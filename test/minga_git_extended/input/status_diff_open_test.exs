@@ -15,10 +15,12 @@ defmodule MingaGitExtended.Input.GitStatusDiffOpenTest do
   alias MingaEditor.Extension.GitDiff
   alias MingaEditor.Extension.GitDiff.Origin
   alias MingaEditor.Extension.GitDiff.Target
+  alias MingaEditor.Extension.Sidebar
   alias MingaEditor.GitStatus.Panel, as: GitStatusPanel
   alias MingaEditor.Shell.Traditional.SidebarWorkflow
   alias MingaEditor.Shell.Traditional.NoticeWorkflow
   alias MingaEditor.State, as: EditorState
+  alias MingaEditor.State.ExtensionSurfaces
   alias MingaGitExtended.Commands
 
   @source {:extension, :minga_git_extended}
@@ -240,9 +242,12 @@ defmodule MingaGitExtended.Input.GitStatusDiffOpenTest do
     }
 
     tui = %TuiState{cursor_index: 1, collapsed: %{}}
+    table = Module.concat(__MODULE__, "Sidebar#{System.unique_integer([:positive])}")
+    start_supervised!({Sidebar, name: table, notify: false})
 
     %EditorState{
       effect_scheduler: scheduler,
+      extension_surfaces: ExtensionSurfaces.new(sidebar_registry: table),
       frontend: %MingaEditor.State.Frontend{
         port_manager: self(),
         rendering: :disabled,
