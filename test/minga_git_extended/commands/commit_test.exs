@@ -14,7 +14,11 @@ defmodule MingaGitExtended.CommandsCommitTest do
   @moduletag :tmp_dir
 
   setup %{tmp_dir: root} do
-    state = TestHelpers.base_state()
+    # The buffer publishes path events on a private bus, because the global Git.Tracker would
+    # otherwise resolve the stubbed root after `set_root/2` and start a Git.Repo for it.
+    events_registry = :"#{__MODULE__}.Events.#{System.unique_integer([:positive])}"
+    start_supervised!({Minga.Events, name: events_registry})
+    state = TestHelpers.base_state(events_registry: events_registry)
     :ok = Sidebar.register_git_status(Sidebar.table_for(state), @source)
     :ok = CodeLease.activate_source(@source, [Commands])
 
