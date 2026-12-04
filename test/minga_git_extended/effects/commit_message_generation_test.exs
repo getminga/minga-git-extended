@@ -89,7 +89,7 @@ defmodule MingaGitExtended.Effects.CommitMessageGenerationTest do
 
   test "an outstanding generation cannot overwrite an open prompt", %{state: state} do
     {started, _request} = schedule(state)
-    occupied = PromptUI.open(started, MingaEditor.UI.Prompt.WorkspaceRename)
+    occupied = PromptUI.open(started, MingaEditor.UI.Prompt.ProjectAdd)
     {finished, _outcome} = finish(occupied)
     assert PromptUI.render_data(finished) == PromptUI.render_data(occupied)
 
