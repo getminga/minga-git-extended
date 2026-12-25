@@ -1,35 +1,35 @@
-defmodule MingaGitExtended.Input.GitStatusDiffOpenTest do
-  @moduledoc "Tests Git status diff opening for staged, deleted, and conflicted entries."
-  # Registers GitExtended callbacks and switches the shared Git backend for the real conflict fixture.
+defmodule MingaGitExtended.Input.StatusDiffOpenTest do
+  @moduledoc "Tests status sidebar async actions and diff opening for staged, deleted, and conflicted entries."
+  # Registers extension callbacks and switches the shared Git backend for the real conflict fixture.
   use ExUnit.Case, async: false
 
   alias Minga.Buffer
   alias Minga.Extension.ArtifactAdmission
   alias Minga.Extension.CallbackRegistry
   alias Minga.Extension.CodeLease
+  alias Minga.Extension.InvocationContext
   alias Minga.Git
   alias Minga.Git.Stub, as: GitStub
-  alias MingaEditor.Input.GitStatus
+  alias Minga.Project.FileTree
   alias MingaEditor.Effect.Outcome
   alias MingaEditor.EffectScheduler
-  alias MingaEditor.Extension.GitDiff
-  alias MingaEditor.Extension.GitDiff.Origin
-  alias MingaEditor.Extension.GitDiff.Target
+  alias MingaEditor.Extension.AsyncJob
   alias MingaEditor.Extension.Sidebar
-  alias MingaEditor.GitStatus.Panel, as: GitStatusPanel
-  alias MingaEditor.Shell.Traditional.SidebarWorkflow
   alias MingaEditor.Shell.Traditional.NoticeWorkflow
   alias MingaEditor.State, as: EditorState
   alias MingaEditor.State.ExtensionSurfaces
+  alias MingaEditor.State.FileTree, as: FileTreeState
   alias MingaGitExtended.Commands
+  alias MingaGitExtended.DiffActions
+  alias MingaGitExtended.DiffView
+  alias MingaGitExtended.StatusSidebar
 
   @source {:extension, :minga_git_extended}
-  @none 0
   @effect_timeout 1_000
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} do
-    register_git_diff_callback()
+    register_callbacks()
 
     task_supervisor =
       start_supervised!(Supervisor.child_spec({Task.Supervisor, []}, id: make_ref()))
@@ -43,99 +43,344 @@ defmodule MingaGitExtended.Input.GitStatusDiffOpenTest do
       )
 
     :ok = EffectScheduler.attach(scheduler, self())
+    StatusSidebar.reset_cache()
+    :ok = Sidebar.unregister_source(@source)
+    :ok = StatusSidebar.register()
 
-    on_exit(fn -> GitStub.clear(dir) end)
+    on_exit(fn ->
+      StatusSidebar.reset_cache()
+      Sidebar.unregister_source(@source)
+      GitStub.clear(dir)
+    end)
 
     {:ok, git_root: dir, scheduler: scheduler}
   end
 
-  test "previewing a staged status entry opens the staged index diff", %{
-    git_root: git_root,
-    scheduler: scheduler
-  } do
-    rel_path = "file.txt"
+  test "surface_action open_diff opens staged and unstaged diffs asynchronously for distinct section rows",
+       %{
+         git_root: git_root,
+         scheduler: scheduler
+       } do
+    rel_path = "both.txt"
     File.write!(Path.join(git_root, rel_path), "worktree\n")
+    GitStub.set_root(git_root, git_root)
     GitStub.set_head(git_root, rel_path, "head\n")
     GitStub.set_staged(git_root, rel_path, "staged\n")
 
-    entry = %Git.StatusEntry{path: rel_path, status: :modified, staged: true}
-    state = state_with_selected_entry(entry, scheduler, git_root)
-
-    {:handled, state} = GitStatus.handle_key(state, ?p, @none)
-    state = receive_effect(state, scheduler)
-    active_buf = state.workspace.buffers.active
-
-    assert Buffer.buffer_name(active_buf) == "file.txt [diff:staged]"
-    assert buffer_content(active_buf) =~ "staged"
-    refute buffer_content(active_buf) =~ "worktree"
-  end
-
-  test "previewing a deleted status entry opens a deletion diff without reading the missing file",
-       %{git_root: git_root, scheduler: scheduler} do
-    rel_path = "deleted.txt"
-    GitStub.set_head(git_root, rel_path, "removed\n")
-    GitStub.set_staged(git_root, rel_path, :deleted)
-
-    entry = %Git.StatusEntry{path: rel_path, status: :deleted, staged: true}
-    state = state_with_selected_entry(entry, scheduler, git_root)
-
-    {:handled, state} = GitStatus.handle_key(state, ?p, @none)
-    state = receive_effect(state, scheduler)
-    active_buf = state.workspace.buffers.active
-
-    assert Buffer.buffer_name(active_buf) == "deleted.txt [diff:staged]"
-    assert buffer_content(active_buf) =~ "removed"
-    refute MingaEditor.Shell.Traditional.NoticeWorkflow.message(state) =~ "Could not read"
-  end
-
-  test "GUI open diff uses the rendered base path and section when display paths repeat", %{
-    git_root: git_root,
-    scheduler: scheduler
-  } do
-    rel_path = "both.txt"
-    base = Path.join(git_root, "nested")
-    File.mkdir!(base)
-    File.write!(Path.join(base, rel_path), "worktree\n")
-    GitStub.set_head(git_root, "nested/both.txt", "head\n")
-    GitStub.set_staged(git_root, "nested/both.txt", "staged\n")
-
     staged_entry = %Git.StatusEntry{path: rel_path, status: :modified, staged: true}
     changed_entry = %Git.StatusEntry{path: rel_path, status: :modified, staged: false}
+    GitStub.set_status(git_root, [staged_entry, changed_entry])
 
-    staged = state_with_panel_entries([changed_entry, staged_entry], scheduler, git_root, base)
-    staged_panel_id = SidebarWorkflow.git_status_panel(staged).id
+    state = open_sidebar_and_refresh(state_for_repo(scheduler, git_root), scheduler)
+
+    assert {:ok, %{visible?: true, focused?: true, badge_count: 2}} =
+             Sidebar.state(@source, StatusSidebar.id())
+
+    entry = Sidebar.get(StatusSidebar.id())
+    staged_row_id = Enum.find_index(entry.snapshot.rows, &(&1.id == "staged:#{rel_path}")) + 1
+    unstaged_row_id = Enum.find_index(entry.snapshot.rows, &(&1.id == "unstaged:#{rel_path}")) + 1
 
     {:noreply, staged_pending} =
       MingaEditor.handle_info(
-        {:minga_input, {:gui_action, {:git_open_diff, staged_panel_id, rel_path, 0}}},
-        staged
+        {:minga_input,
+         {:gui_action, {:surface_action, 7, entry.offer, "open_diff", staged_row_id}}},
+        state
       )
 
-    staged_state = receive_effect(staged_pending, scheduler)
+    staged_state = apply_next_effect(staged_pending, scheduler, AsyncJob)
     staged_buf = staged_state.workspace.buffers.active
     assert Buffer.buffer_name(staged_buf) == "both.txt [diff:staged]"
     assert buffer_content(staged_buf) =~ "staged"
     refute buffer_content(staged_buf) =~ "worktree"
 
-    changed = state_with_panel_entries([staged_entry, changed_entry], scheduler, git_root, base)
-    changed_panel_id = SidebarWorkflow.git_status_panel(changed).id
-
     {:noreply, changed_pending} =
       MingaEditor.handle_info(
-        {:minga_input, {:gui_action, {:git_open_diff, changed_panel_id, rel_path, 1}}},
-        changed
+        {:minga_input,
+         {:gui_action, {:surface_action, 7, entry.offer, "open_diff", unstaged_row_id}}},
+        staged_state
       )
 
-    changed_state = receive_effect(changed_pending, scheduler)
+    changed_state = apply_next_effect(changed_pending, scheduler, AsyncJob)
     changed_buf = changed_state.workspace.buffers.active
     assert Buffer.buffer_name(changed_buf) == "both.txt [diff:unstaged]"
 
-    assert {:ok, %Target{contents: {"staged\n", "worktree\n"}}} =
-             GitDiff.target(changed_state, changed_buf)
+    assert {:ok, %{contents: {"staged\n", "worktree\n"}}} =
+             InvocationContext.with_source(@source, fn ->
+               DiffView.target(changed_state, changed_buf)
+             end)
   end
 
-  test "previewing a conflicted entry compares HEAD to the worktree without permitting staging",
-       %{git_root: root, scheduler: scheduler} do
+  test "surface_action stage and unstage mutate via AsyncJob and refresh the snapshot", %{
+    git_root: git_root,
+    scheduler: scheduler
+  } do
+    rel_path = "file.txt"
+    file = Path.join(git_root, rel_path)
+    previous_backend = Application.fetch_env!(:minga, :git_module)
+    Application.put_env(:minga, :git_module, Minga.Git.System)
+    on_exit(fn -> Application.put_env(:minga, :git_module, previous_backend) end)
+
+    assert {_, 0} = git(git_root, ["init", "--initial-branch=main", "--template="])
+    File.write!(file, "initial\n")
+    assert {_, 0} = git(git_root, ["add", "--", rel_path])
+    assert {_, 0} = git(git_root, ["commit", "-m", "initial"])
+    File.write!(file, "modified\n")
+
+    state = open_sidebar_and_refresh(state_for_repo(scheduler, git_root), scheduler)
+    entry = Sidebar.get(StatusSidebar.id())
+    row_id = Enum.find_index(entry.snapshot.rows, &(&1.id == "unstaged:#{rel_path}")) + 1
+
+    {:noreply, stage_pending} =
+      MingaEditor.handle_info(
+        {:minga_input, {:gui_action, {:surface_action, 7, entry.offer, "stage", row_id}}},
+        state
+      )
+
+    staged_state = apply_next_effect(stage_pending, scheduler, AsyncJob)
+    staged_entry = Sidebar.get(StatusSidebar.id())
+
+    staged_row_id =
+      Enum.find_index(staged_entry.snapshot.rows, &(&1.id == "staged:#{rel_path}")) + 1
+
+    assert staged_row_id > 0
+
+    {:noreply, unstage_pending} =
+      MingaEditor.handle_info(
+        {:minga_input,
+         {:gui_action, {:surface_action, 7, staged_entry.offer, "unstage", staged_row_id}}},
+        staged_state
+      )
+
+    _unstaged_state = apply_next_effect(unstage_pending, scheduler, AsyncJob)
+    unstaged_entry = Sidebar.get(StatusSidebar.id())
+    assert Enum.any?(unstaged_entry.snapshot.rows, &(&1.id == "unstaged:#{rel_path}"))
+    refute Enum.any?(unstaged_entry.snapshot.rows, &(&1.id == "staged:#{rel_path}"))
+  end
+
+  test "surface_action close updates sidebar state so toggle reopens cleanly", %{
+    git_root: git_root,
+    scheduler: scheduler
+  } do
+    GitStub.set_root(git_root, git_root)
+    GitStub.set_status(git_root, [])
+
+    state = open_sidebar_and_refresh(state_for_repo(scheduler, git_root), scheduler)
+    assert {:ok, %{visible?: true, focused?: true}} = Sidebar.state(@source, StatusSidebar.id())
+
+    offer = Sidebar.get(StatusSidebar.id()).offer
+
+    {:noreply, closed} =
+      MingaEditor.handle_info(
+        {:minga_input, {:gui_action, {:surface_action, 7, offer, "close", 0}}},
+        state
+      )
+
+    assert {:ok, %{visible?: false, focused?: false}} = Sidebar.state(@source, StatusSidebar.id())
+
+    _reopened = open_sidebar_and_refresh(closed, scheduler)
+    assert {:ok, %{visible?: true, focused?: true}} = Sidebar.state(@source, StatusSidebar.id())
+  end
+
+  test "on_stale clears a stuck loading snapshot", %{
+    git_root: git_root,
+    scheduler: scheduler
+  } do
+    GitStub.set_root(git_root, git_root)
+    state = state_for_repo(scheduler, git_root)
+
+    {:schedule, next_state, refresh_job} =
+      InvocationContext.with_source(@source, fn -> StatusSidebar.toggle(state) end)
+
+    # Activate the token via on_start, as the scheduler does once admitted.
+    started_state =
+      InvocationContext.with_source(@source, fn ->
+        StatusSidebar.on_start(next_state, refresh_job.args)
+      end)
+
+    assert Sidebar.get(StatusSidebar.id()).snapshot.status == :loading
+
+    _ =
+      InvocationContext.with_source(@source, fn ->
+        StatusSidebar.on_stale(started_state, :scope_changed, refresh_job.args)
+      end)
+
+    snapshot = Sidebar.get(StatusSidebar.id()).snapshot
+    assert snapshot.status == :empty
+    assert snapshot.message =~ "Context changed"
+  end
+
+  test "a rejected duplicate refresh under single_flight does not clobber the running job token",
+       %{
+         git_root: git_root,
+         scheduler: scheduler
+       } do
+    GitStub.set_root(git_root, git_root)
+
+    GitStub.set_status(git_root, [
+      %Git.StatusEntry{path: "kept.txt", status: :modified, staged: false}
+    ])
+
+    state = state_for_repo(scheduler, git_root)
+
+    {:schedule, pending_state, first_job} =
+      InvocationContext.with_source(@source, fn -> StatusSidebar.toggle(state) end)
+
+    running_state = AsyncJob.submit(pending_state, @source, first_job)
+    assert_receive {:effect_lifecycle, %Outcome{value: :running} = running}, @effect_timeout
+
+    {:noreply, running_state} =
+      MingaEditor.handle_info({:effect_lifecycle, running}, running_state)
+
+    assert Sidebar.get(StatusSidebar.id()).snapshot.status == :loading
+
+    # Propose and submit a duplicate while the first job is still active.
+    {:schedule, dup_state, dup_job} =
+      InvocationContext.with_source(@source, fn -> StatusSidebar.refresh(running_state) end)
+
+    rejected_state = AsyncJob.submit(dup_state, @source, dup_job)
+    assert NoticeWorkflow.message(rejected_state) == "A Git status operation is already running"
+
+    # The original job's completion must still be accepted and populate the snapshot.
+    assert_receive {:effect_result, ^scheduler,
+                    %Outcome{request: %{effect: %{__struct__: AsyncJob}}} = outcome},
+                   @effect_timeout
+
+    {:noreply, _done} =
+      MingaEditor.handle_info({:effect_result, scheduler, outcome}, rejected_state)
+
+    snapshot = Sidebar.get(StatusSidebar.id()).snapshot
+    assert snapshot.status == :ready
+    assert Enum.any?(snapshot.rows, &(&1.id == "unstaged:kept.txt"))
+  end
+
+  test "refresh drops stale results when active file changes while project_root is set", %{
+    git_root: git_root,
+    scheduler: scheduler
+  } do
+    other_root = git_root <> "-other"
+    File.mkdir_p!(other_root)
+    first_file = Path.join(git_root, "a.txt")
+    second_file = Path.join(other_root, "b.txt")
+    File.write!(first_file, "a\n")
+    File.write!(second_file, "b\n")
+    GitStub.set_root(first_file, git_root)
+    GitStub.set_root(second_file, other_root)
+
+    GitStub.set_status(git_root, [
+      %Git.StatusEntry{path: "a.txt", status: :modified, staged: false}
+    ])
+
+    on_exit(fn ->
+      GitStub.clear(first_file)
+      GitStub.clear(second_file)
+      File.rm_rf!(other_root)
+    end)
+
+    first_buf =
+      start_supervised!(
+        Supervisor.child_spec({Buffer, file_path: first_file}, id: :first_repo_buf)
+      )
+
+    second_buf =
+      start_supervised!(
+        Supervisor.child_spec({Buffer, file_path: second_file}, id: :second_repo_buf)
+      )
+
+    state = state_for_repo(scheduler, git_root)
+    {state, _reg} = EditorState.register_buffer(state, first_buf, :open)
+
+    {:schedule, pending_state, job} =
+      InvocationContext.with_source(@source, fn -> StatusSidebar.toggle(state) end)
+
+    pending_state = AsyncJob.submit(pending_state, @source, job)
+    assert_receive {:effect_lifecycle, %Outcome{value: :running} = running}, @effect_timeout
+
+    {:noreply, pending_state} =
+      MingaEditor.handle_info({:effect_lifecycle, running}, pending_state)
+
+    {switched_state, _reg} = EditorState.register_buffer(pending_state, second_buf, :open)
+
+    assert_receive {:effect_result, ^scheduler,
+                    %Outcome{request: %{effect: %{__struct__: AsyncJob}}} = outcome},
+                   @effect_timeout
+
+    {:noreply, _after} =
+      MingaEditor.handle_info({:effect_result, scheduler, outcome}, switched_state)
+
+    # The stale refresh from repo A must not overwrite the sidebar after switching active file.
+    assert Sidebar.get(StatusSidebar.id()).snapshot.status == :loading
+  end
+
+  test "refresh and mutation share one AsyncJob key so a pre-mutation refresh cannot race", %{
+    git_root: git_root,
+    scheduler: scheduler
+  } do
+    GitStub.set_root(git_root, git_root)
+
+    GitStub.set_status(git_root, [
+      %Git.StatusEntry{path: "file.txt", status: :modified, staged: false}
+    ])
+
+    state = open_sidebar_and_refresh(state_for_repo(scheduler, git_root), scheduler)
+    entry = Sidebar.get(StatusSidebar.id())
+    row_id = Enum.find_index(entry.snapshot.rows, &(&1.id == "unstaged:file.txt")) + 1
+
+    {:schedule, _s1, stage_job} =
+      InvocationContext.with_source(@source, fn ->
+        StatusSidebar.handle_action(state, "stage", %{item_id: "unstaged:file.txt"})
+      end)
+
+    {:schedule, _s2, refresh_job} =
+      InvocationContext.with_source(@source, fn -> StatusSidebar.refresh(state) end)
+
+    assert refresh_job.key == StatusSidebar.job_key()
+    assert stage_job.key == StatusSidebar.job_key()
+
+    # Activate the newer refresh token via on_start, then deliver the superseded mutation result.
+    _ =
+      InvocationContext.with_source(@source, fn ->
+        StatusSidebar.on_start(state, refresh_job.args)
+      end)
+
+    stale_outcome = {:completed, {:repo_snapshot, git_root, nil, {"main", 0, 0, []}}}
+
+    _ =
+      InvocationContext.with_source(@source, fn ->
+        StatusSidebar.on_result(state, stale_outcome, stage_job.args)
+      end)
+
+    assert row_id > 0
+    assert Sidebar.get(StatusSidebar.id()).snapshot.status == :loading
+  end
+
+  test "open_git_diff_for_path opens a deleted staged entry via AsyncJob", %{
+    git_root: git_root,
+    scheduler: scheduler
+  } do
+    rel_path = "deleted.txt"
+    GitStub.set_head(git_root, rel_path, "removed\n")
+    GitStub.set_staged(git_root, rel_path, :deleted)
+
+    state = state_for_repo(scheduler, git_root)
+    abs_path = Path.join(git_root, rel_path)
+
+    state =
+      MingaEditor.Extension.EventWorkflow.dispatch(
+        state,
+        {:editor_action, :open_git_diff_for_path, {git_root, rel_path, abs_path, :deleted, true}}
+      )
+      |> receive_effect(scheduler)
+
+    active_buf = state.workspace.buffers.active
+    assert Buffer.buffer_name(active_buf) == "deleted.txt [diff:staged]"
+    assert buffer_content(active_buf) =~ "removed"
+    refute NoticeWorkflow.message(state) =~ "Could not read"
+  end
+
+  test "open_git_diff_for_path previews a conflicted entry without permitting staging", %{
+    git_root: root,
+    scheduler: scheduler
+  } do
     path = "conflict.txt"
     file = Path.join(root, path)
     ours = "our version\n"
@@ -159,25 +404,41 @@ defmodule MingaGitExtended.Input.GitStatusDiffOpenTest do
     conflicted = File.read!(file)
     assert conflicted =~ "<<<<<<<"
 
-    entry = %Git.StatusEntry{path: path, status: :conflict, staged: false}
-    state = state_with_selected_entry(entry, scheduler, root)
-    {:handled, pending} = GitStatus.handle_key(state, ?p, @none)
-    shown = receive_effect(pending, scheduler)
-    view = shown.workspace.buffers.active
+    state =
+      state_for_repo(scheduler, root)
+      |> MingaEditor.Extension.EventWorkflow.dispatch(
+        {:editor_action, :open_git_diff_for_path, {root, path, file, :conflict, false}}
+      )
+      |> receive_effect(scheduler)
 
+    view = state.workspace.buffers.active
     assert Buffer.buffer_name(view) == "conflict.txt [diff:conflict]"
 
-    assert {:ok, %Target{origin: %Origin{section: :conflict}, contents: {^ours, ^conflicted}}} =
-             GitDiff.target(shown, view)
+    assert {:ok, %{origin: %{section: :conflict}, contents: {^ours, ^conflicted}}} =
+             InvocationContext.with_source(@source, fn -> DiffView.target(state, view) end)
 
     File.write!(file, ours)
     assert {_, 0} = git(root, ["add", "--", path])
     File.write!(file, conflicted)
 
-    blocked = Commands.execute(shown, :git_stage_hunk)
+    blocked =
+      InvocationContext.with_source(@source, fn -> Commands.execute(state, :git_stage_hunk) end)
+
     assert NoticeWorkflow.message(blocked) == "Cannot stage from a conflict diff view"
     assert {:ok, ^ours} = Git.index_blob(root, path)
     assert File.read!(file) == conflicted
+  end
+
+  defp open_sidebar_and_refresh(state, scheduler) do
+    case InvocationContext.with_source(@source, fn -> StatusSidebar.toggle(state) end) do
+      {:schedule, next_state, job} ->
+        next_state
+        |> AsyncJob.submit(@source, job)
+        |> apply_next_effect(scheduler, AsyncJob)
+
+      next_state ->
+        next_state
+    end
   end
 
   defp git(root, args) do
@@ -198,10 +459,9 @@ defmodule MingaGitExtended.Input.GitStatusDiffOpenTest do
     )
   end
 
-  defp register_git_diff_callback do
-    callback = MingaGitExtended.Commands
-    modules = [callback, MingaGitExtended.DiffActions]
-    fingerprint = :crypto.hash(:sha256, Atom.to_string(callback))
+  defp register_callbacks do
+    modules = [Commands, DiffActions, DiffView, StatusSidebar]
+    fingerprint = :crypto.hash(:sha256, Atom.to_string(Commands))
     admission = start_supervised!({ArtifactAdmission, name: nil})
 
     {:ok, claim} =
@@ -214,7 +474,7 @@ defmodule MingaGitExtended.Input.GitStatusDiffOpenTest do
     :ok = CodeLease.activate_source(@source, modules)
 
     :ok =
-      CallbackRegistry.register_extension(:minga_git_extended, [{callback, [:editor_action], []}],
+      CallbackRegistry.register_extension(:minga_git_extended, [{Commands, [:editor_action], []}],
         artifact_admission: admission
       )
 
@@ -225,45 +485,26 @@ defmodule MingaGitExtended.Input.GitStatusDiffOpenTest do
     end)
   end
 
-  defp state_with_selected_entry(entry, scheduler, git_root),
-    do: state_with_panel_entries([entry], scheduler, git_root, git_root, :tui)
-
-  defp state_with_panel_entries(entries, scheduler, git_root, entry_base_path, backend \\ :gui) do
-    alias MingaEditor.GitStatus.TUIState, as: TuiState
-
-    panel_data = %{
-      repo_state: :normal,
-      git_root: git_root,
-      entry_base_path: entry_base_path,
-      branch: "main",
-      ahead: 0,
-      behind: 0,
-      entries: entries
-    }
-
-    tui = %TuiState{cursor_index: 1, collapsed: %{}}
-    table = Module.concat(__MODULE__, "Sidebar#{System.unique_integer([:positive])}")
-    start_supervised!({Sidebar, name: table, notify: false})
+  defp state_for_repo(scheduler, git_root) do
+    tree = FileTreeState.begin_root_scan(%FileTreeState{}, FileTree.new(git_root), :project)
 
     %EditorState{
       effect_scheduler: scheduler,
-      extension_surfaces: ExtensionSurfaces.new(sidebar_registry: table),
+      extension_surfaces: ExtensionSurfaces.new(sidebar_registry: Sidebar.default_table()),
       frontend: %MingaEditor.State.Frontend{
         port_manager: self(),
         rendering: :disabled,
-        backend: backend
+        backend: :gui
       },
-      workspace: %MingaEditor.Session.State{keymap_scope: :git_status},
+      workspace: %MingaEditor.Session.State{file_tree: tree},
       interaction: %MingaEditor.State.Interaction{}
     }
-    |> SidebarWorkflow.replace_git_status(GitStatusPanel.new(panel_data))
-    |> SidebarWorkflow.replace_git_status_tui(tui)
   end
 
   defp receive_effect(state, scheduler) do
     state
     |> apply_next_effect(scheduler, MingaEditor.Extension.EventEffect)
-    |> apply_next_effect(scheduler, MingaEditor.Extension.RepositoryJob)
+    |> apply_next_effect(scheduler, AsyncJob)
   end
 
   defp apply_next_effect(state, scheduler, effect) do

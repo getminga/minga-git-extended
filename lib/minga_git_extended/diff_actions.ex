@@ -1,24 +1,22 @@
 defmodule MingaGitExtended.DiffActions do
-  @moduledoc "Owns the Git snapshots and actions behind editor-managed diff views."
+  @moduledoc "Owns the Git snapshots and actions behind extension-managed diff virtual buffers."
 
-  @behaviour MingaEditor.Extension.RepositoryJob.Handler
+  @behaviour MingaEditor.Extension.AsyncJob.Handler
 
   alias Minga.Buffer
+  alias Minga.Core.Diff
   alias Minga.Git
   alias Minga.Git.TrackedFile
+  alias MingaEditor.Extension.AsyncJob
   alias MingaEditor.Extension.EditorAPI
-  alias MingaEditor.Extension.GitDiff
-  alias MingaEditor.Extension.GitDiff.Hunk
-  alias MingaEditor.Extension.GitDiff.Origin
-  alias MingaEditor.Extension.GitDiff.Target
-  alias MingaEditor.Extension.RepositoryJob
-  alias MingaEditor.Extension.RepositoryJob.Handler
+  alias MingaGitExtended.DiffView
 
   @typep state :: EditorAPI.state()
   @typep hunk_action :: :stage | :revert | :preview
   @typep direction :: :next | :previous
   @typep status_target :: {String.t(), String.t(), atom(), boolean()}
-  @typep status_comparison :: {String.t(), String.t(), Origin.section()}
+  @typep status_comparison :: {String.t(), String.t(), DiffView.section()}
+  @typep job_args :: {String.t(), status_comparison()}
   @type command ::
           :git_diff_file
           | :git_diff_toggle_staged
@@ -35,7 +33,7 @@ defmodule MingaGitExtended.DiffActions do
   @spec execute(state(), command()) :: state()
   def execute(state, :git_diff_file) do
     with_tracked(state, EditorAPI.active_buffer(state), fn buffer, file ->
-      origin = %Origin{
+      origin = %{
         git_root: file.root,
         rel_path: file.path,
         source_buffer: buffer,
@@ -52,16 +50,16 @@ defmodule MingaGitExtended.DiffActions do
   def execute(state, :git_diff_toggle_staged) do
     buffer = EditorAPI.active_buffer(state)
 
-    case GitDiff.target(state, buffer) do
-      {:ok, %Target{origin: %Origin{source_buffer: nil}}} ->
+    case DiffView.target(state, buffer) do
+      {:ok, %{origin: %{source_buffer: nil}}} ->
         EditorAPI.notice(state, "Cannot toggle staged: diff opened from status panel")
 
-      {:ok, %Target{origin: origin}} ->
+      {:ok, %{origin: origin}} ->
         section = if origin.section == :staged, do: :unstaged, else: :staged
         updated = %{origin | section: section}
         replace(state, buffer, updated, diff_message(updated))
 
-      {:error, {:stale_source, %Target{origin: origin}}} ->
+      {:error, {:stale_source, %{origin: origin}}} ->
         refresh_stale(state, buffer, origin)
 
       nil ->
@@ -72,9 +70,9 @@ defmodule MingaGitExtended.DiffActions do
   def execute(state, :git_diff_toggle_layout) do
     buffer = EditorAPI.active_buffer(state)
 
-    case GitDiff.target(state, buffer) do
-      {:ok, %Target{layout: layout}} -> toggle_layout(state, buffer, layout)
-      {:error, {:stale_source, %Target{origin: origin}}} -> refresh_stale(state, buffer, origin)
+    case DiffView.target(state, buffer) do
+      {:ok, %{layout: layout}} -> toggle_layout(state, buffer, layout)
+      {:error, {:stale_source, %{origin: origin}}} -> refresh_stale(state, buffer, origin)
       nil -> EditorAPI.notice(state, "Not a diff view")
     end
   end
@@ -100,36 +98,41 @@ defmodule MingaGitExtended.DiffActions do
 
   @doc "Proposes reading the exact status entry outside the editor process."
   @spec propose_status(state(), String.t(), status_target()) ::
-          state() | {:schedule, state(), RepositoryJob.t()}
+          state() | {:schedule, state(), AsyncJob.t()}
   def propose_status(state, root, {path, absolute_path, status, staged?}) do
     target = {path, absolute_path, status_section(status, staged?)}
 
-    case RepositoryJob.propose(state, :diff_open, root, __MODULE__, target) do
+    case AsyncJob.propose(state, __MODULE__, {root, target},
+           key: :diff_open,
+           scope: :active_buffer,
+           timeout_ms: 12_000,
+           busy_message: "A repository job is already running"
+         ) do
       {:ok, job} -> {:schedule, state, job}
       {:error, reason} -> EditorAPI.notice(state, "Git diff not scheduled: #{inspect(reason)}")
     end
   end
 
-  @spec status_section(atom(), boolean()) :: Origin.section()
+  @spec status_section(atom(), boolean()) :: DiffView.section()
   defp status_section(:conflict, _staged?), do: :conflict
   defp status_section(_status, true), do: :staged
   defp status_section(_status, false), do: :unstaged
 
   @impl true
-  @spec run(String.t(), status_comparison()) :: {:ok, Target.contents()} | {:error, String.t()}
-  def run(root, {path, _absolute_path, :staged}) do
+  @spec run(job_args()) :: {:ok, DiffView.contents()} | {:error, String.t()}
+  def run({root, {path, _absolute_path, :staged}}) do
     with {:ok, indexed} <- Git.index_blob(root, path) do
       {:ok, {head_content(root, path), indexed}}
     end
   end
 
-  def run(root, {path, absolute_path, :conflict}) do
+  def run({root, {path, absolute_path, :conflict}}) do
     with {:ok, current} <- status_worktree(absolute_path) do
       {:ok, {head_content(root, path), current}}
     end
   end
 
-  def run(root, {path, absolute_path, :unstaged}) do
+  def run({root, {path, absolute_path, :unstaged}}) do
     with {:ok, indexed} <- Git.index_blob(root, path),
          {:ok, current} <- status_worktree(absolute_path) do
       {:ok, {indexed, current}}
@@ -145,19 +148,30 @@ defmodule MingaGitExtended.DiffActions do
   end
 
   @impl true
-  @spec on_result(state(), String.t(), Handler.outcome(), status_comparison()) :: state()
-  def on_result(state, root, {:completed, {base, current}}, {path, _absolute, section}) do
-    open(state, %Origin{git_root: root, rel_path: path, section: section}, {base, current})
+  @spec on_result(state(), AsyncJob.Handler.outcome(), job_args()) :: state()
+  def on_result(state, {:completed, {base, current}}, {root, {path, _absolute, section}}) do
+    open(
+      state,
+      %{git_root: root, rel_path: path, section: section, source_buffer: nil},
+      {base, current}
+    )
   end
 
-  def on_result(state, _root, {status, error}, _target) do
+  def on_result(state, {status, error}, _args) do
     message = if is_binary(error), do: error, else: inspect(error)
     EditorAPI.notice(state, "Git diff #{status}: #{message}")
   end
 
-  @spec open(state(), Origin.t(), Target.contents()) :: state()
+  @impl true
+  @spec on_stale(state(), atom(), job_args()) :: state()
+  def on_stale(state, :scope_changed, _args),
+    do: EditorAPI.notice(state, "Git diff context changed; retry opening the diff")
+
+  def on_stale(state, _reason, _args), do: state
+
+  @spec open(state(), DiffView.origin(), DiffView.contents()) :: state()
   defp open(state, origin, contents) do
-    case GitDiff.open(state, origin, contents) do
+    case DiffView.open(state, origin, contents) do
       {:ok, updated} ->
         EditorAPI.notice(updated, diff_message(origin))
 
@@ -169,12 +183,12 @@ defmodule MingaGitExtended.DiffActions do
     end
   end
 
-  @spec diff_message(Origin.t()) :: String.t()
-  defp diff_message(%Origin{rel_path: path, section: section}) do
+  @spec diff_message(DiffView.origin()) :: String.t()
+  defp diff_message(%{rel_path: path, section: section}) do
     "Diff (#{section}): #{Path.basename(path)}"
   end
 
-  @spec toggle_layout(state(), pid(), Target.layout()) :: state()
+  @spec toggle_layout(state(), pid(), DiffView.layout()) :: state()
   defp toggle_layout(state, buffer, current) do
     {layout, label} =
       case current do
@@ -182,7 +196,7 @@ defmodule MingaGitExtended.DiffActions do
         :side_by_side -> {:unified, "unified"}
       end
 
-    case GitDiff.set_layout(state, buffer, layout) do
+    case DiffView.set_layout(state, buffer, layout) do
       {:ok, updated} ->
         EditorAPI.notice(updated, "Diff layout: #{label}")
 
@@ -198,9 +212,9 @@ defmodule MingaGitExtended.DiffActions do
   defp navigate(state, direction) do
     buffer = EditorAPI.active_buffer(state)
 
-    case GitDiff.target(state, buffer) do
+    case DiffView.target(state, buffer) do
       {:ok, _target} ->
-        case GitDiff.navigate(state, buffer, direction) do
+        case DiffView.navigate(state, buffer, direction) do
           {:ok, updated} ->
             updated
 
@@ -211,7 +225,7 @@ defmodule MingaGitExtended.DiffActions do
             EditorAPI.notice(state, "Hunk navigation failed: #{inspect(reason)}")
         end
 
-      {:error, {:stale_source, %Target{origin: origin}}} ->
+      {:error, {:stale_source, %{origin: origin}}} ->
         refresh_stale(state, buffer, origin)
 
       nil ->
@@ -234,9 +248,9 @@ defmodule MingaGitExtended.DiffActions do
   defp hunk_action(state, action) do
     buffer = EditorAPI.active_buffer(state)
 
-    case GitDiff.target(state, buffer) do
+    case DiffView.target(state, buffer) do
       {:ok, target} -> view_action(state, buffer, action, target)
-      {:error, {:stale_source, %Target{origin: origin}}} -> refresh_stale(state, buffer, origin)
+      {:error, {:stale_source, %{origin: origin}}} -> refresh_stale(state, buffer, origin)
       nil -> source_action(state, buffer, action)
     end
   end
@@ -253,7 +267,7 @@ defmodule MingaGitExtended.DiffActions do
     end)
   end
 
-  @spec apply_source_action(state(), pid(), hunk_action(), TrackedFile.t(), Hunk.change()) ::
+  @spec apply_source_action(state(), pid(), hunk_action(), TrackedFile.t(), Diff.hunk()) ::
           state()
   defp apply_source_action(state, _buffer, :stage, file, change) do
     case stage_change(file.root, file.path, {file.base, file.content}, change) do
@@ -275,21 +289,21 @@ defmodule MingaGitExtended.DiffActions do
 
   defp apply_source_action(state, _buffer, :preview, _file, change), do: preview(state, change)
 
-  @spec view_action(state(), pid(), hunk_action(), Target.t()) :: state()
-  defp view_action(state, _buffer, action, %Target{origin: %Origin{section: section}})
+  @spec view_action(state(), pid(), hunk_action(), DiffView.target()) :: state()
+  defp view_action(state, _buffer, action, %{origin: %{section: section}})
        when section in [:staged, :conflict] and action in [:stage, :revert],
        do: EditorAPI.notice(state, "Cannot #{action} from a #{section} diff view")
 
-  defp view_action(state, _buffer, :revert, %Target{origin: %Origin{source_buffer: nil}}),
+  defp view_action(state, _buffer, :revert, %{origin: %{source_buffer: nil}}),
     do: EditorAPI.notice(state, "Cannot revert: diff opened from status panel")
 
-  defp view_action(state, _buffer, _action, %Target{hunk: nil}),
+  defp view_action(state, _buffer, _action, %{hunk: nil}),
     do: EditorAPI.notice(state, "No hunk at cursor")
 
-  defp view_action(state, _buffer, :preview, %Target{hunk: %Hunk{change: change}}),
+  defp view_action(state, _buffer, :preview, %{hunk: %{change: change}}),
     do: preview(state, change)
 
-  defp view_action(state, buffer, :stage, %Target{origin: origin, contents: contents, hunk: hunk}) do
+  defp view_action(state, buffer, :stage, %{origin: origin, contents: contents, hunk: hunk}) do
     {_base, revised} = contents
 
     with :ok <- check_worktree(origin, revised),
@@ -301,9 +315,8 @@ defmodule MingaGitExtended.DiffActions do
     end
   end
 
-  defp view_action(state, buffer, :revert, %Target{} = target) do
-    %Target{origin: origin, contents: {base, revised}, hunk: hunk, source_version: version} =
-      target
+  defp view_action(state, buffer, :revert, %{} = target) do
+    %{origin: origin, contents: {base, revised}, hunk: hunk, source_version: version} = target
 
     # Reverting this projection restores index content, so reject an out-of-date base.
     with {:ok, ^base} <- Git.index_blob(origin.git_root, origin.rel_path),
@@ -321,8 +334,8 @@ defmodule MingaGitExtended.DiffActions do
       EditorAPI.notice(state, "Source buffer no longer available")
   end
 
-  @spec check_worktree(Origin.t(), binary() | nil) :: :ok | :stale | {:error, String.t()}
-  defp check_worktree(%Origin{source_buffer: nil} = origin, revised) do
+  @spec check_worktree(DiffView.origin(), binary() | nil) :: :ok | :stale | {:error, String.t()}
+  defp check_worktree(%{source_buffer: nil} = origin, revised) do
     case working_content(origin) do
       {:ok, ^revised} -> :ok
       {:ok, _changed} -> :stale
@@ -330,9 +343,9 @@ defmodule MingaGitExtended.DiffActions do
     end
   end
 
-  defp check_worktree(%Origin{}, _revised), do: :ok
+  defp check_worktree(_origin, _revised), do: :ok
 
-  @spec stage_change(String.t(), String.t(), Target.contents(), Hunk.change()) ::
+  @spec stage_change(String.t(), String.t(), DiffView.contents(), Diff.hunk()) ::
           :ok | {:error, String.t()}
   defp stage_change(root, path, {base, revised}, change) do
     with :ok <- Git.stage_change(root, path, base, revised, change) do
@@ -360,7 +373,7 @@ defmodule MingaGitExtended.DiffActions do
     end)
   end
 
-  @spec preview(state(), Hunk.change()) :: state()
+  @spec preview(state(), Diff.hunk()) :: state()
   defp preview(state, %{type: :added, count: count}),
     do: EditorAPI.notice(state, "+#{count} added line(s)")
 
@@ -377,14 +390,14 @@ defmodule MingaGitExtended.DiffActions do
     EditorAPI.notice(state, "#{description}: #{excerpt}#{suffix}")
   end
 
-  @spec refresh_stale(state(), pid(), Origin.t()) :: state()
+  @spec refresh_stale(state(), pid(), DiffView.origin()) :: state()
   defp refresh_stale(state, buffer, origin),
     do: replace(state, buffer, origin, "Diff view changed; retry hunk action")
 
-  @spec replace(state(), pid(), Origin.t(), String.t()) :: state()
+  @spec replace(state(), pid(), DiffView.origin(), String.t()) :: state()
   defp replace(state, buffer, origin, notice) do
     with {:ok, contents} <- current_contents(origin),
-         {:ok, updated} <- GitDiff.replace(state, buffer, origin.section, contents) do
+         {:ok, updated} <- DiffView.replace(state, buffer, origin.section, contents) do
       EditorAPI.notice(updated, notice)
     else
       {:error, reason} ->
@@ -392,25 +405,31 @@ defmodule MingaGitExtended.DiffActions do
     end
   end
 
-  @spec current_contents(Origin.t()) :: {:ok, Target.contents()} | {:error, term()}
-  defp current_contents(%Origin{git_root: root, rel_path: path, section: :staged}) do
+  @spec current_contents(DiffView.origin()) :: {:ok, DiffView.contents()} | {:error, term()}
+  defp current_contents(%{git_root: root, rel_path: path, section: :staged}) do
     with {:ok, indexed} <- Git.index_blob(root, path) do
       {:ok, {head_content(root, path), indexed}}
     end
   end
 
-  defp current_contents(%Origin{git_root: root, rel_path: path, section: :unstaged} = origin) do
+  defp current_contents(%{git_root: root, rel_path: path, section: :unstaged} = origin) do
     with {:ok, indexed} <- Git.index_blob(root, path),
          {:ok, working} <- working_content(origin) do
       {:ok, {indexed, working}}
     end
   end
 
-  @spec working_content(Origin.t()) :: {:ok, binary() | nil} | {:error, term()}
-  defp working_content(%Origin{source_buffer: nil, git_root: root, rel_path: path}),
+  defp current_contents(%{git_root: root, rel_path: path, section: :conflict} = origin) do
+    with {:ok, working} <- working_content(origin) do
+      {:ok, {head_content(root, path), working}}
+    end
+  end
+
+  @spec working_content(DiffView.origin()) :: {:ok, binary() | nil} | {:error, term()}
+  defp working_content(%{source_buffer: nil, git_root: root, rel_path: path}),
     do: read_worktree(Path.join(root, path))
 
-  defp working_content(%Origin{source_buffer: buffer}) do
+  defp working_content(%{source_buffer: buffer}) do
     {:ok, Buffer.content(buffer)}
   catch
     :exit, {reason, _call} when reason in [:noproc, :normal, :shutdown] ->

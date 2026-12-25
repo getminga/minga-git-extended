@@ -19,7 +19,7 @@ defmodule MingaGitExtended.LifecycleTest do
   alias Minga.Keymap.KeyParser
   alias MingaEditor.Effect.Outcome
   alias MingaEditor.EffectScheduler
-  alias MingaEditor.Extension.RepositoryJob
+  alias MingaEditor.Extension.AsyncJob
   alias MingaEditor.Extension.Sidebar
   alias MingaGitExtended.Effects.CommitMessageGeneration
   alias MingaGitExtended.Effects.RemoteOperation
@@ -136,7 +136,7 @@ defmodule MingaGitExtended.LifecycleTest do
                :command
              )
 
-    RepositoryJob.submit(state, source, job)
+    AsyncJob.submit(state, source, job)
 
     assert_receive {:effect_lifecycle,
                     %Outcome{value: :running, request: %{source: ^source} = request}},
@@ -166,7 +166,7 @@ defmodule MingaGitExtended.LifecycleTest do
                :command
              )
 
-    RepositoryJob.submit(state, @source, proposal)
+    AsyncJob.submit(state, @source, proposal)
 
     assert_receive {:effect_result, ^scheduler, %Outcome{value: {:completed, _}} = delayed},
                    @timeout
@@ -305,13 +305,13 @@ defmodule MingaGitExtended.LifecycleTest do
     assert {:command, :git_branch_picker, _description} = lookup_leader(ctx.keymap, "g b")
     assert {:command, :git_blame_line, _description} = lookup_leader(ctx.keymap, "g B")
     assert {:command, :git_stage_hunk, _description} = lookup_leader(ctx.keymap, "g s")
-    assert %{semantic_kind: "git_status", source: @source} = Sidebar.get("git_status")
+    assert %{semantic_kind: "source_control", source: @source} = Sidebar.get("source_control")
   end
 
   defp assert_git_extended_contributions_removed(ctx) do
     assert :error = CommandRegistry.lookup(ctx.command_registry, :git_status_toggle)
     assert :not_found = lookup_leader(ctx.keymap, "g g")
-    assert Sidebar.get("git_status") == nil
+    assert Sidebar.get("source_control") == nil
   end
 
   defp lookup_leader(keymap, sequence) do
@@ -369,6 +369,5 @@ defmodule MingaGitExtended.LifecycleTest do
     :ok = CommandRegistry.unregister_source(@source)
     :ok = ActiveKeymap.unregister_source(@source)
     :ok = Sidebar.unregister_source(@source)
-    :ok = Sidebar.sync_git_status(Sidebar.default_table(), nil, false, false)
   end
 end

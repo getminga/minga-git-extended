@@ -208,7 +208,7 @@ defmodule MingaGitExtended do
 
   @impl true
   def init(_config) do
-    with :ok <- MingaEditor.Extension.GitStatus.register() do
+    with :ok <- MingaGitExtended.StatusSidebar.register() do
       {:ok, %{}}
     end
   end

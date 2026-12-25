@@ -8,12 +8,12 @@ defmodule MingaGitExtended.Commands do
 
   alias Minga.Git
   alias MingaEditor.Extension.EditorAPI
-  alias MingaEditor.Extension.GitStatus
   alias MingaEditor.Extension.Picker
   alias MingaGitExtended.Conflicts
   alias MingaGitExtended.DiffActions
   alias MingaGitExtended.Effects.CommitMessageGeneration
   alias MingaGitExtended.Effects.RemoteOperation
+  alias MingaGitExtended.StatusSidebar
   alias MingaGitExtended.UI.Picker.GitBranchSource
   alias MingaGitExtended.UI.Picker.GitChangedSource
   alias MingaGitExtended.UI.Picker.GitLogFileSource
@@ -101,7 +101,7 @@ defmodule MingaGitExtended.Commands do
 
   # ── Status panel toggle ────────────────────────────────────────────────────
 
-  def execute(state, :git_status_toggle), do: GitStatus.toggle(state)
+  def execute(state, :git_status_toggle), do: StatusSidebar.toggle(state)
 
   # ── Changed files picker ────────────────────────────────────────────────────
 
@@ -238,18 +238,19 @@ defmodule MingaGitExtended.Commands do
     end
   end
 
-  @spec open_git_commit_prompt(state(), MingaGitExtended.UI.Prompt.GitCommit.variant()) :: state()
+  @spec open_git_commit_prompt(state(), MingaGitExtended.UI.Prompt.GitCommit.variant()) ::
+          result()
   defp open_git_commit_prompt(state, variant) do
-    case GitStatus.prepare_commit(state) do
+    case StatusSidebar.prepare_commit(state) do
       {state, {:ok, root, last_message}} ->
         default = if variant == :amend, do: last_message || "", else: ""
         MingaGitExtended.UI.Prompt.GitCommit.open(state, root, variant, default)
 
+      {state, :pending} ->
+        StatusSidebar.propose_commit_prompt(state, variant)
+
       {state, :not_git} ->
         EditorAPI.notice(state, "Not in a git repository")
-
-      {state, :repo_unavailable} ->
-        state
     end
   end
 end
