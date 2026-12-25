@@ -9,8 +9,8 @@ defmodule MingaGitExtended.Effects.CommitMessageGenerationTest do
   alias Minga.Project.FileTree
   alias MingaEditor.Effect.Outcome
   alias MingaEditor.EffectScheduler
+  alias MingaEditor.Extension.AsyncJob
   alias MingaEditor.Extension.EditorAPI
-  alias MingaEditor.Extension.RepositoryJob
   alias MingaEditor.PromptUI
   alias MingaEditor.Session.State, as: SessionState
   alias MingaEditor.State, as: EditorState
@@ -107,7 +107,7 @@ defmodule MingaGitExtended.Effects.CommitMessageGenerationTest do
     send(worker, {:release_dependency, :generator})
 
     {finished, outcome} = finish(switched)
-    assert outcome.value == {:stale, :repository_changed}
+    assert outcome.value == {:stale, :scope_changed}
     refute PromptUI.open?(finished)
   end
 
@@ -130,13 +130,40 @@ defmodule MingaGitExtended.Effects.CommitMessageGenerationTest do
     send(worker, {:release_dependency, :generator})
 
     {finished, outcome} = finish(switched)
-    assert outcome.value == {:stale, :repository_changed}
+    assert outcome.value == {:stale, :scope_changed}
     refute PromptUI.open?(finished)
 
     assert MingaEditor.Shell.Traditional.NoticeWorkflow.message(finished) ==
              "Commit message result ignored after repository changed"
 
-    assert RepositoryJob.render?(outcome)
+    assert AsyncJob.render?(outcome)
+  end
+
+  @tag :tmp_dir
+  test "changing the active file while project_root is set discards a stale result", ctx do
+    project_root = Path.join(ctx.tmp_dir, "workspace")
+    first_root = Path.join(ctx.tmp_dir, "repo-a")
+    second_root = Path.join(ctx.tmp_dir, "repo-b")
+    File.mkdir_p!(project_root)
+    first = repository_file(first_root)
+    second = repository_file(second_root)
+
+    state = project(ctx.state, project_root)
+    {state, _registration} = EditorState.register_buffer(state, first, :open)
+    assert EditorAPI.project_root(state) == project_root
+
+    Dependencies.put(:generator, {:block, {:ok, "late subject"}})
+    {started, _request} = schedule(state, first_root)
+    assert_receive {:dependency_called, :generator, worker, "diff --git"}, @timeout
+
+    {switched, _registration} = EditorState.register_buffer(started, second, :open)
+    send(worker, {:release_dependency, :generator})
+
+    {finished, _outcome} = finish(switched)
+    refute PromptUI.open?(finished)
+
+    assert MingaEditor.Shell.Traditional.NoticeWorkflow.message(finished) ==
+             "Commit message result ignored after repository changed"
   end
 
   test "timeout stops the worker without admitting a duplicate", %{
@@ -182,7 +209,7 @@ defmodule MingaGitExtended.Effects.CommitMessageGenerationTest do
                :command
              )
 
-    RepositoryJob.submit(state, @source, job)
+    AsyncJob.submit(state, @source, job)
   end
 
   defp schedule(state, root \\ @root) do
@@ -191,7 +218,7 @@ defmodule MingaGitExtended.Effects.CommitMessageGenerationTest do
     assert_receive {:effect_lifecycle, %Outcome{value: :running, request: request} = outcome},
                    @timeout
 
-    {started, _outcome} = RepositoryJob.apply(state, outcome)
+    {started, _outcome} = AsyncJob.apply(state, outcome)
     {started, request}
   end
 
@@ -199,7 +226,7 @@ defmodule MingaGitExtended.Effects.CommitMessageGenerationTest do
     scheduler = state.effect_scheduler
     assert_receive {:effect_result, ^scheduler, %Outcome{} = outcome}, @timeout
     assert :ok = EffectScheduler.claim(scheduler, outcome)
-    {updated, finished} = RepositoryJob.apply(state, outcome)
+    {updated, finished} = AsyncJob.apply(state, outcome)
     EffectScheduler.finalize(scheduler, finished)
     _ordered = EffectScheduler.stats(scheduler)
     {updated, finished}

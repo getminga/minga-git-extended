@@ -1,19 +1,32 @@
 defmodule MingaGitExtended.Effects.RemoteOperation do
   @moduledoc "Runs a remote Git action against the repository captured by its command or retry."
-  @behaviour MingaEditor.Extension.RepositoryJob.Handler
+  @behaviour MingaEditor.Extension.AsyncJob.Handler
 
   alias Minga.Git
+  alias MingaEditor.Extension.AsyncJob
   alias MingaEditor.Extension.EditorAPI
-  alias MingaEditor.Extension.GitFeedback
-  alias MingaEditor.Extension.RepositoryJob
+  alias MingaEditor.Extension.Notification
+
+  @notification_id :remote_feedback
+  @auto_dismiss_ms 3_000
 
   @type operation :: :push | :pull | :fetch | :pull_and_retry
-  @typep args :: {operation(), module()}
-  @typep command_result :: EditorAPI.state() | {:schedule, EditorAPI.state(), RepositoryJob.t()}
+  @typep args :: {String.t(), operation(), module()}
+  @typep command_result :: EditorAPI.state() | {:schedule, EditorAPI.state(), AsyncJob.t()}
+
+  @doc "Returns the local notification id used for remote operation feedback."
+  @spec notification_id() :: atom()
+  def notification_id, do: @notification_id
 
   @spec propose(EditorAPI.state(), String.t(), operation(), module()) :: command_result()
   def propose(state, root, operation, git \\ Git) do
-    case RepositoryJob.propose(state, :remote, root, __MODULE__, {operation, git}) do
+    case AsyncJob.propose(state, __MODULE__, {root, operation, git},
+           key: :remote,
+           scope: :workspace,
+           timeout_ms: 120_000,
+           activity: :git_syncing,
+           busy_message: "A repository job is already running"
+         ) do
       {:ok, job} ->
         {:schedule, state, job}
 
@@ -23,8 +36,8 @@ defmodule MingaGitExtended.Effects.RemoteOperation do
   end
 
   @impl true
-  @spec run(String.t(), args()) :: {:ok, :ok} | {:error, term()}
-  def run(root, {operation, git}) do
+  @spec run(args()) :: {:ok, :ok} | {:error, term()}
+  def run({root, operation, git}) do
     case perform(root, operation, git) do
       :ok -> {:ok, :ok}
       {:error, _reason} = error -> error
@@ -34,30 +47,54 @@ defmodule MingaGitExtended.Effects.RemoteOperation do
   end
 
   @impl true
-  @spec on_start(EditorAPI.state(), String.t(), args()) :: EditorAPI.state()
-  def on_start(state, _root, {operation, _git}),
-    do: GitFeedback.progress(state, progress_message(operation))
+  @spec on_start(EditorAPI.state(), args()) :: EditorAPI.state()
+  def on_start(state, {_root, operation, _git}) do
+    state
+    |> Notification.dismiss(@notification_id)
+    |> EditorAPI.notice(progress_message(operation))
+  end
 
   @impl true
-  @spec on_result(EditorAPI.state(), String.t(), RepositoryJob.Handler.outcome(), args()) ::
-          EditorAPI.state()
-  def on_result(state, _root, {:completed, :ok}, {operation, _git}),
-    do: GitFeedback.publish(state, success_message(operation), :success)
-
-  def on_result(state, root, {:failed, :timeout}, {operation, git}) do
-    git.refresh_status(root)
-    GitFeedback.publish(state, "#{operation_name(operation)} timed out", :error)
+  @spec on_result(EditorAPI.state(), AsyncJob.Handler.outcome(), args()) :: EditorAPI.state()
+  def on_result(state, {:completed, :ok}, {_root, operation, _git}) do
+    Notification.publish(state, success_message(operation),
+      id: @notification_id,
+      level: :success,
+      auto_dismiss_ms: @auto_dismiss_ms,
+      notice?: true
+    )
   end
 
-  def on_result(state, root, {:failed, reason}, {operation, git}) do
+  def on_result(state, {:failed, :timeout}, {root, operation, git}) do
+    git.refresh_status(root)
+
+    Notification.publish(state, "#{operation_name(operation)} timed out",
+      id: @notification_id,
+      level: :error,
+      notice?: true
+    )
+  end
+
+  def on_result(state, {:failed, reason}, {root, operation, git}) do
     message = "#{operation_name(operation)} failed: #{format_reason(reason)}"
-    retry = retry_job(state, root, operation, reason, git)
-    GitFeedback.publish(state, message, :error, retry)
+    actions = retry_actions(state, root, operation, reason, git)
+
+    Notification.publish(state, message,
+      id: @notification_id,
+      level: :error,
+      actions: actions,
+      notice?: true
+    )
   end
 
-  def on_result(state, root, {:canceled, _reason}, {_operation, git}) do
+  def on_result(state, {:canceled, _reason}, {root, _operation, git}) do
     git.refresh_status(root)
-    GitFeedback.publish(state, "Git operation canceled", :error)
+
+    Notification.publish(state, "Git operation canceled",
+      id: @notification_id,
+      level: :error,
+      notice?: true
+    )
   end
 
   @spec perform(String.t(), operation(), module()) :: :ok | {:error, term()}
@@ -72,23 +109,42 @@ defmodule MingaGitExtended.Effects.RemoteOperation do
     end
   end
 
-  @spec retry_job(EditorAPI.state(), String.t(), operation(), term(), module()) ::
-          RepositoryJob.t() | nil
-  defp retry_job(state, root, :push, reason, git) when is_binary(reason) do
+  @spec retry_actions(EditorAPI.state(), String.t(), operation(), term(), module()) :: [
+          Notification.action_spec()
+        ]
+  defp retry_actions(state, root, :push, reason, git) when is_binary(reason) do
     if String.contains?(String.downcase(reason), [
          "non-fast-forward",
          "fetch first",
          "remote contains work",
          "tip of your current branch is behind"
        ]) do
-      case RepositoryJob.propose(state, :remote, root, __MODULE__, {:pull_and_retry, git}) do
-        {:ok, job} -> job
-        {:error, _reason} -> nil
+      case AsyncJob.propose(state, __MODULE__, {root, :pull_and_retry, git},
+             key: :remote,
+             scope: :workspace,
+             timeout_ms: 120_000,
+             activity: :git_syncing,
+             busy_message: "A repository job is already running"
+           ) do
+        {:ok, job} ->
+          [
+            %{
+              id: "pull_and_retry",
+              label: "Pull and retry",
+              letter: "r",
+              dispatch: {:job, job}
+            }
+          ]
+
+        {:error, _reason} ->
+          []
       end
+    else
+      []
     end
   end
 
-  defp retry_job(_state, _root, _operation, _reason, _git), do: nil
+  defp retry_actions(_state, _root, _operation, _reason, _git), do: []
 
   @spec format_reason(term()) :: String.t()
   defp format_reason(reason) when is_binary(reason), do: reason

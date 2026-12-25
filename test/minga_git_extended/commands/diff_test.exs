@@ -2,18 +2,20 @@ defmodule MingaGitExtended.CommandsDiffTest do
   use ExUnit.Case, async: false
 
   alias Minga.Buffer
+  alias Minga.Extension.CodeLease
+  alias Minga.Extension.InvocationContext
   alias Minga.Git
   alias Minga.Git.Stub
   alias Minga.Git.Tracker
   alias Minga.Project.Root
   alias MingaEditor.Extension.EditorAPI
-  alias MingaEditor.Extension.GitDiff
-  alias MingaEditor.Extension.GitDiff.Origin
-  alias MingaEditor.Extension.GitDiff.Target
   alias MingaEditor.RenderPipeline.TestHelpers
   alias MingaEditor.Shell.Traditional.NoticeWorkflow
   alias MingaGitExtended.Commands
+  alias MingaGitExtended.DiffActions
+  alias MingaGitExtended.DiffView
 
+  @source {:extension, :minga_git_extended}
   @moduletag :tmp_dir
   @path "file.txt"
   @base "old first\ncontext\nold second\n"
@@ -21,45 +23,53 @@ defmodule MingaGitExtended.CommandsDiffTest do
   @first_staged "new first\ncontext\nold second\n"
 
   setup %{tmp_dir: tmp_dir} do
+    :ok = CodeLease.activate_source(@source, [Commands, DiffActions, DiffView])
+
     {:ok, root} = Root.canonical_path(tmp_dir)
     file = Path.join(root, @path)
     File.write!(file, @revised)
     :ok = Stub.set_head(root, @path, @base)
     source = start_supervised!({Buffer, file_path: file})
-    on_exit(fn -> Stub.clear(root) end)
+
+    on_exit(fn ->
+      Stub.clear(root)
+      {:ok, token} = CodeLease.quiesce_source(@source)
+      :ok = CodeLease.complete_unload(token)
+    end)
+
     %{root: root, working_path: file, source: source}
   end
 
   test "staging one side-by-side hunk retains the second edit and the layout", ctx do
     {state, view} = open_view(ctx, :side_by_side)
-    updated = Commands.execute(state, :git_stage_hunk)
+    updated = exec(state, :git_stage_hunk)
 
     assert {:ok, @first_staged} = Stub.show_staged(ctx.root, @path)
     assert Buffer.content(ctx.source) == @revised
     assert File.read!(ctx.working_path) == @revised
     assert NoticeWorkflow.message(updated) == "Hunk 1/2 staged"
 
-    assert {:ok, %Target{layout: :side_by_side, contents: {@first_staged, @revised}}} =
-             GitDiff.target(updated, view)
+    assert {:ok, %{layout: :side_by_side, contents: {@first_staged, @revised}}} =
+             view_target(updated, view)
   end
 
   test "reverting a displayed hunk only restores that change and preserves the layout", ctx do
     {state, view} = open_view(ctx, :side_by_side)
-    updated = Commands.execute(state, :git_revert_hunk)
+    updated = exec(state, :git_revert_hunk)
     reverted = "old first\ncontext\nnew second\n"
 
     assert Buffer.content(ctx.source) == reverted
     assert File.read!(ctx.working_path) == @revised
     assert {:ok, @base} = Stub.show_staged(ctx.root, @path)
 
-    assert {:ok, %Target{layout: :side_by_side, contents: {@base, ^reverted}}} =
-             GitDiff.target(updated, view)
+    assert {:ok, %{layout: :side_by_side, contents: {@base, ^reverted}}} =
+             view_target(updated, view)
   end
 
   test "a context row does not revert the next change", ctx do
     {state, view} = open_view(ctx, :unified)
     :ok = Buffer.move_to(view, {2, 0})
-    updated = Commands.execute(state, :git_revert_hunk)
+    updated = exec(state, :git_revert_hunk)
 
     assert NoticeWorkflow.message(updated) == "No hunk at cursor"
     assert Buffer.content(ctx.source) == @revised
@@ -69,28 +79,28 @@ defmodule MingaGitExtended.CommandsDiffTest do
     {state, view} = open_view(ctx, :unified)
     edited = "a later edit\ncontext\nnew second\n"
     :ok = Buffer.replace_content(ctx.source, edited)
-    updated = Commands.execute(state, :git_stage_hunk)
+    updated = exec(state, :git_stage_hunk)
 
     assert {:ok, @base} = Stub.show_staged(ctx.root, @path)
     assert NoticeWorkflow.message(updated) =~ "retry hunk action"
-    assert {:ok, %Target{contents: {@base, ^edited}}} = GitDiff.target(updated, view)
+    assert {:ok, %{contents: {@base, ^edited}}} = view_target(updated, view)
   end
 
   test "a staged deletion can be inspected without reverting the working buffer", ctx do
     {state, _} = open_view(ctx, :side_by_side)
     :ok = Stub.set_staged(ctx.root, @path, :deleted)
-    shown = Commands.execute(state, :git_diff_toggle_staged)
+    shown = exec(state, :git_diff_toggle_staged)
     view = EditorAPI.active_buffer(shown)
 
     assert {:ok,
-            %Target{
-              origin: %Origin{section: :staged},
+            %{
+              origin: %{section: :staged},
               contents: {@base, nil},
               layout: :side_by_side
             }} =
-             GitDiff.target(shown, view)
+             view_target(shown, view)
 
-    blocked = Commands.execute(shown, :git_revert_hunk)
+    blocked = exec(shown, :git_revert_hunk)
     assert NoticeWorkflow.message(blocked) == "Cannot revert from a staged diff view"
     assert Buffer.content(ctx.source) == @revised
   end
@@ -99,7 +109,7 @@ defmodule MingaGitExtended.CommandsDiffTest do
     {state, _view} = open_view(ctx, :unified)
     :ok = Stub.set_index_blob(ctx.root, @path, {:error, "Git index path is unmerged"})
 
-    updated = Commands.execute(state, :git_revert_hunk)
+    updated = exec(state, :git_revert_hunk)
 
     assert NoticeWorkflow.message(updated) =~ "unmerged"
     assert Buffer.content(ctx.source) == @revised
@@ -115,7 +125,7 @@ defmodule MingaGitExtended.CommandsDiffTest do
     {state, source, _tracker} = open_tracked(working_path, root)
     assert {:ok, nil} = Stub.index_blob(root, path)
 
-    updated = Commands.execute(state, :git_stage_hunk)
+    updated = exec(state, :git_stage_hunk)
 
     assert NoticeWorkflow.message(updated) == "Hunk staged"
     assert {:ok, ^content} = Stub.index_blob(root, path)
@@ -156,7 +166,7 @@ defmodule MingaGitExtended.CommandsDiffTest do
     assert {:ok, %{root: ^new_root, path: @path, base: ^new_head, content: ^new_text}} =
              Git.tracked_file(source)
 
-    updated = Commands.execute(state, :git_stage_hunk)
+    updated = exec(state, :git_stage_hunk)
     assert NoticeWorkflow.message(updated) == "Hunk staged"
     assert {:ok, @base} = Stub.index_blob(old_root, @path)
     assert {:ok, ^new_text} = Stub.index_blob(new_root, @path)
@@ -172,9 +182,9 @@ defmodule MingaGitExtended.CommandsDiffTest do
 
     assert Buffer.file_path(ctx.source) == ctx.working_path
     assert Buffer.version(ctx.source) == version
-    assert {:error, {:stale_source, %Target{hunk: nil}}} = GitDiff.target(state, view)
+    assert {:error, {:stale_source, %{hunk: nil}}} = view_target(state, view)
 
-    updated = Commands.execute(state, :git_stage_hunk)
+    updated = exec(state, :git_stage_hunk)
     assert NoticeWorkflow.message(updated) =~ "stale_source"
     assert {:ok, @base} = Stub.index_blob(ctx.root, @path)
   end
@@ -198,34 +208,69 @@ defmodule MingaGitExtended.CommandsDiffTest do
 
     assert Buffer.file_path(source) == working_path
     assert Buffer.version(source) == version
-    assert {:error, {:stale_source, %Target{hunk: nil}}} = GitDiff.target(state, view)
-    assert NoticeWorkflow.message(Commands.execute(state, :git_stage_hunk)) =~ "stale_source"
+    assert {:error, {:stale_source, %{hunk: nil}}} = view_target(state, view)
+    assert NoticeWorkflow.message(exec(state, :git_stage_hunk)) =~ "stale_source"
     assert {:ok, @base} = Stub.index_blob(root, @path)
+  end
+
+  test "a diff opened through a symlinked git_root stays current until retargeted", %{
+    root: parent
+  } do
+    real_root = Path.join(parent, "real-root")
+    alt_root = Path.join(parent, "alt-root")
+    link_root = Path.join(parent, "link-root")
+    File.mkdir!(real_root)
+    File.mkdir!(alt_root)
+    File.ln_s!(real_root, link_root)
+
+    File.write!(Path.join(real_root, @path), @revised)
+    File.write!(Path.join(alt_root, @path), @revised)
+    :ok = Stub.set_head(link_root, @path, @base)
+    on_exit(fn -> Stub.clear(link_root) end)
+
+    source =
+      start_supervised!({Buffer, file_path: Path.join(link_root, @path)},
+        id: :symlink_root_source
+      )
+
+    {state, view} = open_view(%{root: link_root, source: source}, :unified)
+    assert {:ok, %{origin: %{git_root: ^link_root}}} = view_target(state, view)
+
+    File.rm!(link_root)
+    File.ln_s!(alt_root, link_root)
+
+    assert {:error, {:stale_source, %{hunk: nil}}} = view_target(state, view)
   end
 
   test "recreating a deleted worktree path as an empty file invalidates its selected deletion",
        ctx do
     File.rm!(ctx.working_path)
-    origin = %Origin{git_root: ctx.root, rel_path: @path, section: :unstaged}
-    {:ok, shown} = GitDiff.open(TestHelpers.gui_state(), origin, {@base, nil})
+    origin = %{git_root: ctx.root, rel_path: @path, section: :unstaged, source_buffer: nil}
+
+    {:ok, shown} =
+      in_source(fn -> DiffView.open(TestHelpers.gui_state(), origin, {@base, nil}) end)
+
     view = EditorAPI.active_buffer(shown)
     File.write!(ctx.working_path, "")
 
-    updated = Commands.execute(shown, :git_stage_hunk)
+    updated = exec(shown, :git_stage_hunk)
 
     assert NoticeWorkflow.message(updated) =~ "retry hunk action"
     assert {:ok, @base} = Stub.show_staged(ctx.root, @path)
-    assert {:ok, %Target{contents: {@base, ""}}} = GitDiff.target(updated, view)
+    assert {:ok, %{contents: {@base, ""}}} = view_target(updated, view)
   end
 
   test "a dangling symlink invalidates a selected worktree deletion without staging it", ctx do
     File.rm!(ctx.working_path)
-    origin = %Origin{git_root: ctx.root, rel_path: @path, section: :unstaged}
-    {:ok, shown} = GitDiff.open(TestHelpers.gui_state(), origin, {@base, nil})
+    origin = %{git_root: ctx.root, rel_path: @path, section: :unstaged, source_buffer: nil}
+
+    {:ok, shown} =
+      in_source(fn -> DiffView.open(TestHelpers.gui_state(), origin, {@base, nil}) end)
+
     missing_target = Path.join(ctx.root, "missing.txt")
     File.ln_s!(missing_target, ctx.working_path)
 
-    updated = Commands.execute(shown, :git_stage_hunk)
+    updated = exec(shown, :git_stage_hunk)
 
     assert NoticeWorkflow.message(updated) =~ "Stage failed"
     assert {:ok, @base} = Stub.index_blob(ctx.root, @path)
@@ -239,7 +284,6 @@ defmodule MingaGitExtended.CommandsDiffTest do
     state = EditorAPI.open_file(TestHelpers.gui_state(), path)
     source = EditorAPI.active_buffer(state)
     assert Buffer.file_path(source) == path
-    # The open event comes from this process, so it precedes the barrier.
     :sys.get_state(Tracker)
     tracker = Git.tracking_pid(source)
     assert is_pid(tracker)
@@ -248,16 +292,22 @@ defmodule MingaGitExtended.CommandsDiffTest do
   end
 
   defp open_view(ctx, layout) do
-    origin = %Origin{
+    origin = %{
       git_root: ctx.root,
       rel_path: @path,
       section: :unstaged,
       source_buffer: ctx.source
     }
 
-    {:ok, opened} = GitDiff.open(TestHelpers.gui_state(), origin, {@base, @revised})
-    view = EditorAPI.active_buffer(opened)
-    {:ok, shown} = GitDiff.set_layout(opened, view, layout)
-    {shown, view}
+    in_source(fn ->
+      {:ok, opened} = DiffView.open(TestHelpers.gui_state(), origin, {@base, @revised})
+      view = EditorAPI.active_buffer(opened)
+      {:ok, shown} = DiffView.set_layout(opened, view, layout)
+      {shown, view}
+    end)
   end
+
+  defp exec(state, command), do: in_source(fn -> Commands.execute(state, command) end)
+  defp view_target(state, view), do: in_source(fn -> DiffView.target(state, view) end)
+  defp in_source(fun), do: InvocationContext.with_source(@source, fun)
 end

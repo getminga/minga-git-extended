@@ -7,15 +7,16 @@ defmodule MingaGitExtended.RemoteTest do
   alias Minga.Project.FileTree
   alias MingaEditor.Effect.Outcome
   alias MingaEditor.EffectScheduler
-  alias MingaEditor.Extension.RepositoryJob
-  alias MingaEditor.Shell.Traditional.GitToastWorkflow
+  alias MingaEditor.Extension.AsyncJob
   alias MingaEditor.Session.State, as: SessionState
   alias MingaEditor.State, as: EditorState
   alias MingaEditor.State.FileTree, as: FileTreeState
+  alias MingaEditor.UI.NotificationCenter
   alias MingaGitExtended.Effects.RemoteOperation
   alias MingaGitExtended.Test.EffectDependencies, as: Dependencies
 
   @source {:extension, :minga_git_extended}
+  @notification_id "ext:minga_git_extended:remote_feedback"
   @root "/tmp/git-a"
   @timeout 2_000
 
@@ -41,38 +42,32 @@ defmodule MingaGitExtended.RemoteTest do
     %{state: project(state, @root), scheduler: scheduler}
   end
 
-  test "each remote operation targets the captured repository and refreshes it", %{state: state} do
+  test "each remote operation targets the captured repository, sets activity, and refreshes it",
+       %{state: state, scheduler: scheduler} do
     for {op, message} <- [push: "Pushed", pull: "Pulled", fetch: "Fetched"] do
       {started, _request} = start_operation(state, op)
+      assert EffectScheduler.active_activity?(scheduler, :git_syncing)
       assert_receive {:dependency_called, {:remote, ^op}, worker, @root}, @timeout
       refute worker == self()
       assert_receive {:dependency_called, :refresh, ^worker, @root}, @timeout
       {result, outcome} = finish(started)
       assert outcome.value == {:completed, :ok}
 
-      assert %{message: ^message, level: :success, retry: nil} =
-               result.shell_runtime.state.git_toast
+      notification = NotificationCenter.find(result.feedback.notifications, @notification_id)
+      assert %{title: ^message, level: :success, actions: []} = notification
+      refute EffectScheduler.active_activity?(scheduler, :git_syncing)
     end
   end
 
-  test "a non-fast-forward retry runs the original pull then push; old toast clicks are ignored",
-       %{
-         state: state,
-         scheduler: scheduler
-       } do
+  test "a non-fast-forward retry runs the original pull then push via notification action",
+       %{state: state} do
     failed = reject_push(state)
-    old_id = failed.shell_runtime.state.git_toast.id
-    replacement = reject_push(failed)
-    id = replacement.shell_runtime.state.git_toast.id
     Dependencies.put({:remote, :push}, {:return, :ok})
-
-    assert ^replacement = GitToastWorkflow.retry(replacement, old_id)
-    refute EffectScheduler.active?(scheduler, RepositoryJob)
 
     {:noreply, pending} =
       MingaEditor.handle_info(
-        {:minga_input, {:gui_action, {:git_pull_and_retry, id}}},
-        replacement
+        {:minga_input, {:gui_action, {:notification_action, @notification_id, "pull_and_retry"}}},
+        failed
       )
 
     {pending, _request} = receive_start(pending)
@@ -83,18 +78,48 @@ defmodule MingaGitExtended.RemoteTest do
     assert finished.shell_runtime.state.notice.message == "Pushed"
   end
 
-  test "a toast cannot retry after switching to another repository and back", %{
+  test "a notification retry cannot run after switching to another repository and back", %{
     state: state,
     scheduler: scheduler
   } do
     failed = reject_push(state)
-    id = failed.shell_runtime.state.git_toast.id
     switched = failed |> project("/tmp/git-b") |> project(@root)
-    rejected = GitToastWorkflow.retry(switched, id)
 
-    assert rejected.shell_runtime.state.notice.message == "Repository job was not scheduled"
-    refute EffectScheduler.active?(scheduler, RepositoryJob)
+    {:noreply, rejected} =
+      MingaEditor.handle_info(
+        {:minga_input, {:gui_action, {:notification_action, @notification_id, "pull_and_retry"}}},
+        switched
+      )
+
+    assert rejected.shell_runtime.state.notice.message == "Async job was not scheduled"
+    refute EffectScheduler.active?(scheduler, AsyncJob)
     refute_received {:dependency_called, {:remote, :pull}, _, _}
+  end
+
+  test "a replaced non-retryable error clears the previous retry action", %{
+    state: state,
+    scheduler: scheduler
+  } do
+    failed = reject_push(state)
+
+    assert NotificationCenter.action(
+             failed.feedback.notifications,
+             @notification_id,
+             "pull_and_retry"
+           )
+
+    Dependencies.put({:remote, :push}, {:return, {:error, "permission denied"}})
+    {started, _request} = start_operation(failed, :push)
+    {replaced, outcome} = finish(started)
+    assert outcome.value == {:failed, "permission denied"}
+
+    assert NotificationCenter.action(
+             replaced.feedback.notifications,
+             @notification_id,
+             "pull_and_retry"
+           ) == nil
+
+    refute EffectScheduler.active?(scheduler, AsyncJob)
   end
 
   test "retry never pushes after a failed pull", %{state: state} do
@@ -132,8 +157,14 @@ defmodule MingaGitExtended.RemoteTest do
     {finished, outcome} = finish(started)
     assert outcome.value == {:canceled, :requested}
 
-    assert %{message: "Git operation canceled", retry: nil} =
-             finished.shell_runtime.state.git_toast
+    notification = NotificationCenter.find(finished.feedback.notifications, @notification_id)
+    assert %{title: "Git operation canceled", level: :error} = notification
+
+    assert NotificationCenter.action(
+             finished.feedback.notifications,
+             @notification_id,
+             "pull_and_retry"
+           ) == nil
   end
 
   defp reject_push(state) do
@@ -142,7 +173,14 @@ defmodule MingaGitExtended.RemoteTest do
     assert_receive {:dependency_called, {:remote, :push}, _, @root}, @timeout
     {failed, outcome} = finish(started)
     assert outcome.value == {:failed, "fetch first"}
-    assert %{retry: {@source, _job}} = failed.shell_runtime.state.git_toast
+
+    assert %{dispatch: {:job, {@source, _job}}, letter: "r"} =
+             NotificationCenter.action(
+               failed.feedback.notifications,
+               @notification_id,
+               "pull_and_retry"
+             )
+
     failed
   end
 
@@ -156,14 +194,14 @@ defmodule MingaGitExtended.RemoteTest do
                :command
              )
 
-    state |> RepositoryJob.submit(@source, job) |> receive_start()
+    state |> AsyncJob.submit(@source, job) |> receive_start()
   end
 
   defp receive_start(state) do
     assert_receive {:effect_lifecycle, %Outcome{value: :running, request: request} = running},
                    @timeout
 
-    {updated, _outcome} = RepositoryJob.apply(state, running)
+    {updated, _outcome} = AsyncJob.apply(state, running)
     {updated, request}
   end
 
@@ -171,7 +209,7 @@ defmodule MingaGitExtended.RemoteTest do
     scheduler = state.effect_scheduler
     assert_receive {:effect_result, ^scheduler, %Outcome{} = outcome}, @timeout
     assert :ok = EffectScheduler.claim(scheduler, outcome)
-    {result, terminal} = RepositoryJob.apply(state, outcome)
+    {result, terminal} = AsyncJob.apply(state, outcome)
     EffectScheduler.finalize(scheduler, terminal)
     _ordered = EffectScheduler.stats(scheduler)
     {result, terminal}
