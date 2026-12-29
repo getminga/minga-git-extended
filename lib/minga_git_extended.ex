@@ -7,6 +7,8 @@ defmodule MingaGitExtended do
 
   use Minga.Extension.Editor
 
+  @before_compile MingaGitExtended.HostKeybindings
+
   editor_event_handler(
     MingaGitExtended.Commands,
     [:editor_action]
@@ -172,20 +174,15 @@ defmodule MingaGitExtended do
     execute: {MingaGitExtended.Commands, :git_generate_commit_message}
   )
 
-  # Older hosts still supply their own bracket keys and reject collisions with user config.
-  # The standalone SDK has no runtime keymap and compiles all declarations.
-  if not Code.ensure_loaded?(Minga.Keymap.Active) or
-       function_exported?(Minga.Keymap.Active, :leader_trie, 2) do
-    keybind({:editor, :normal}, "] d", :next_git_hunk, "Next Git hunk", default: true)
-    keybind({:editor, :normal}, "[ d", :prev_git_hunk, "Previous Git hunk", default: true)
-    keybind({:editor, :normal}, "] c", :next_git_hunk, "Next Git hunk", default: true)
-    keybind({:editor, :normal}, "[ c", :prev_git_hunk, "Previous Git hunk", default: true)
-    keybind({:editor, :normal}, "] x", :next_merge_conflict, "Next merge conflict", default: true)
+  keybind({:editor, :normal}, "] d", :next_git_hunk, "Next Git hunk", default: true)
+  keybind({:editor, :normal}, "[ d", :prev_git_hunk, "Previous Git hunk", default: true)
+  keybind({:editor, :normal}, "] c", :next_git_hunk, "Next Git hunk", default: true)
+  keybind({:editor, :normal}, "[ c", :prev_git_hunk, "Previous Git hunk", default: true)
+  keybind({:editor, :normal}, "] x", :next_merge_conflict, "Next merge conflict", default: true)
 
-    keybind({:editor, :normal}, "[ x", :prev_merge_conflict, "Previous merge conflict",
-      default: true
-    )
-  end
+  keybind({:editor, :normal}, "[ x", :prev_merge_conflict, "Previous merge conflict",
+    default: true
+  )
 
   keybind(:normal, "SPC g g", :git_status_toggle, "Git status")
   keybind(:normal, "SPC g f", :git_changed_files, "Changed files")
