@@ -196,6 +196,10 @@ defmodule MingaGitExtended do
   keybind(:normal, "SPC g z l", :git_stash_list, "List stashes")
   keybind(:normal, "SPC g z d", :git_stash_drop, "Drop stash")
   keybind(:normal, "SPC g c g", :git_generate_commit_message, "Generate AI commit message")
+  keybind(:normal, "] c", :next_git_hunk, "Next change")
+  keybind(:normal, "] d", :next_git_hunk, "Next git hunk")
+  keybind(:normal, "[ c", :prev_git_hunk, "Previous change")
+  keybind(:normal, "[ d", :prev_git_hunk, "Previous git hunk")
 
   @impl true
   def name, do: :minga_git_extended

@@ -133,6 +133,59 @@ defmodule MingaGitExtended.CommandsDiffTest do
     assert File.read!(working_path) == content
   end
 
+  describe "source buffer hunk navigation" do
+    test "moves between changes and resets the cursor column", %{root: root} do
+      base = "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7"
+      current = "line 0\nchanged 1\nline 2\nline 3\nline 4\nline 5\nchanged 6\nline 7"
+      path = Path.join(root, "nav.txt")
+      File.write!(path, current)
+      :ok = Stub.set_head(root, "nav.txt", base)
+      {state, source, _tracker} = open_tracked(path, root)
+
+      :ok = Buffer.move_to(source, {0, 4})
+      state = exec(state, :next_git_hunk)
+      assert Buffer.cursor(source) == {1, 0}
+
+      state = exec(state, :next_git_hunk)
+      assert Buffer.cursor(source) == {6, 0}
+
+      _state = exec(state, :prev_git_hunk)
+      assert Buffer.cursor(source) == {1, 0}
+    end
+
+    test "deleted hunks anchor on the line above the deletion", %{root: root} do
+      base = "first\nbefore\ndeleted\nkeep\nold"
+      current = "first\nbefore\nkeep\nnew"
+      path = Path.join(root, "deleted.txt")
+      File.write!(path, current)
+      :ok = Stub.set_head(root, "deleted.txt", base)
+      {state, source, _tracker} = open_tracked(path, root)
+
+      state = exec(state, :next_git_hunk)
+      assert Buffer.cursor(source) == {1, 0}
+
+      state = exec(state, :next_git_hunk)
+      assert Buffer.cursor(source) == {3, 0}
+
+      _state = exec(state, :prev_git_hunk)
+      assert Buffer.cursor(source) == {1, 0}
+    end
+
+    test "a clean tracked buffer leaves the cursor in place", %{root: root} do
+      content = "first\nsecond\n"
+      path = Path.join(root, "clean.txt")
+      File.write!(path, content)
+      :ok = Stub.set_head(root, "clean.txt", content)
+      {state, source, _tracker} = open_tracked(path, root)
+
+      :ok = Buffer.move_to(source, {1, 2})
+      updated = exec(state, :next_git_hunk)
+
+      assert Buffer.cursor(source) == {1, 2}
+      assert NoticeWorkflow.message(updated) == "No next hunk"
+    end
+  end
+
   test "reloading an alias rebinds source staging to the new repository", %{root: parent} do
     old_root = Path.join(parent, "old-repo")
     new_root = Path.join(parent, "new-repo")
