@@ -305,12 +305,27 @@ defmodule MingaGitExtended.LifecycleTest do
     assert {:command, :git_branch_picker, _description} = lookup_leader(ctx.keymap, "g b")
     assert {:command, :git_blame_line, _description} = lookup_leader(ctx.keymap, "g B")
     assert {:command, :git_stage_hunk, _description} = lookup_leader(ctx.keymap, "g s")
+
+    for {sequence, command} <- [
+          {"] c", :next_git_hunk},
+          {"] d", :next_git_hunk},
+          {"[ c", :prev_git_hunk},
+          {"[ d", :prev_git_hunk}
+        ] do
+      assert {:command, ^command, _description} = lookup_normal_prefix(ctx.keymap, sequence)
+    end
+
     assert %{semantic_kind: "source_control", source: @source} = Sidebar.get("source_control")
   end
 
   defp assert_git_extended_contributions_removed(ctx) do
     assert :error = CommandRegistry.lookup(ctx.command_registry, :git_status_toggle)
     assert :not_found = lookup_leader(ctx.keymap, "g g")
+
+    for sequence <- ["] c", "] d", "[ c", "[ d"] do
+      assert :not_found = lookup_normal_prefix(ctx.keymap, sequence)
+    end
+
     assert Sidebar.get("source_control") == nil
   end
 
@@ -319,6 +334,14 @@ defmodule MingaGitExtended.LifecycleTest do
 
     keymap
     |> ActiveKeymap.leader_trie()
+    |> Bindings.lookup_sequence(keys)
+  end
+
+  defp lookup_normal_prefix(keymap, sequence) do
+    {:ok, keys} = KeyParser.parse(sequence)
+
+    keymap
+    |> ActiveKeymap.normal_prefix_trie()
     |> Bindings.lookup_sequence(keys)
   end
 
