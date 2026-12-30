@@ -1,12 +1,12 @@
 defmodule MingaGitExtended.MixProject do
   use Mix.Project
 
-  @source_url "https://github.com/jsmestad/minga-git-extended"
+  @source_url "https://github.com/getminga/minga-git-extended"
 
   def project do
     [
       app: :minga_git_extended,
-      version: "0.1.1",
+      version: "0.1.2",
       elixir: "~> 1.20",
       start_permanent: false,
       deps: deps(Mix.env()),
@@ -40,8 +40,8 @@ defmodule MingaGitExtended.MixProject do
   defp deps(_env) do
     sdk =
       case System.get_env("MINGA_SDK_PATH") do
-        nil -> {:minga_sdk, "~> 0.1.2", only: :dev, runtime: false}
-        path -> {:minga_sdk, path: Path.expand(path), only: :dev, runtime: false}
+        nil -> {:minga_sdk, "~> 0.2.2", runtime: false}
+        path -> {:minga_sdk, path: Path.expand(path), runtime: false}
       end
 
     [sdk, {:ex_doc, "~> 0.40", only: :dev, runtime: false}]

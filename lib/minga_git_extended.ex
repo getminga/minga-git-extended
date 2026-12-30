@@ -7,6 +7,8 @@ defmodule MingaGitExtended do
 
   use Minga.Extension.Editor
 
+  @before_compile MingaGitExtended.HostKeybindings
+
   editor_event_handler(
     MingaGitExtended.Commands,
     [:editor_action]
@@ -172,6 +174,16 @@ defmodule MingaGitExtended do
     execute: {MingaGitExtended.Commands, :git_generate_commit_message}
   )
 
+  keybind({:editor, :normal}, "] d", :next_git_hunk, "Next Git hunk", default: true)
+  keybind({:editor, :normal}, "[ d", :prev_git_hunk, "Previous Git hunk", default: true)
+  keybind({:editor, :normal}, "] c", :next_git_hunk, "Next Git hunk", default: true)
+  keybind({:editor, :normal}, "[ c", :prev_git_hunk, "Previous Git hunk", default: true)
+  keybind({:editor, :normal}, "] x", :next_merge_conflict, "Next merge conflict", default: true)
+
+  keybind({:editor, :normal}, "[ x", :prev_merge_conflict, "Previous merge conflict",
+    default: true
+  )
+
   keybind(:normal, "SPC g g", :git_status_toggle, "Git status")
   keybind(:normal, "SPC g f", :git_changed_files, "Changed files")
   keybind(:normal, "SPC g l", :git_log, "Git log")
@@ -179,7 +191,17 @@ defmodule MingaGitExtended do
   keybind(:normal, "SPC g P", :git_push, "Push")
   keybind(:normal, "SPC g p", :git_pull, "Pull")
   keybind(:normal, "SPC g F", :git_fetch, "Fetch")
-  keybind(:normal, "SPC g d", :git_diff_file, "View diff")
+
+  keybind(:normal, "SPC g d", :git_diff_file, "View diff",
+    default: true,
+    native_gui_group:
+      {"Diff",
+       [
+         {"f", :git_diff_file, "View diff"},
+         {"s", :git_diff_toggle_layout, "Toggle side-by-side diff"}
+       ]}
+  )
+
   keybind(:normal, "SPC g s", :git_stage_hunk, "Stage hunk")
   keybind(:normal, "SPC g u", :git_unstage_file, "Unstage file")
   keybind(:normal, "SPC g r", :git_revert_hunk, "Revert hunk")
@@ -204,7 +226,7 @@ defmodule MingaGitExtended do
   def description, do: "GitExtended"
 
   @impl true
-  def version, do: "0.1.1"
+  def version, do: "0.1.2"
 
   @impl true
   def init(_config) do

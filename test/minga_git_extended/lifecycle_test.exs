@@ -6,6 +6,9 @@ defmodule MingaGitExtended.LifecycleTest do
   # Exercises the global native sidebar registry and extension module reloads.
   use ExUnit.Case, async: false
 
+  import Minga.Test.EditorCase, only: [active_buffer: 1, send_keys_sync: 2, start_editor: 2]
+
+  alias Minga.Buffer
   alias Minga.Command.Registry, as: CommandRegistry
   alias Minga.Extension.ArtifactAdmission
   alias Minga.Extension.CallbackInvoker
@@ -14,6 +17,10 @@ defmodule MingaGitExtended.LifecycleTest do
   alias Minga.Extension.Registry, as: ExtRegistry
   alias Minga.Extension.RuntimeSupervisor
   alias Minga.Extension.Supervisor, as: ExtSupervisor
+  alias Minga.Git
+  alias Minga.Git.Buffer, as: GitBuffer
+  alias Minga.Git.Stub
+  alias Minga.Git.Tracker
   alias Minga.Keymap.Active, as: ActiveKeymap
   alias Minga.Keymap.Bindings
   alias Minga.Keymap.KeyParser
@@ -21,6 +28,7 @@ defmodule MingaGitExtended.LifecycleTest do
   alias MingaEditor.EffectScheduler
   alias MingaEditor.Extension.AsyncJob
   alias MingaEditor.Extension.Sidebar
+  alias MingaEditor.Frontend.Capabilities
   alias MingaGitExtended.Effects.CommitMessageGeneration
   alias MingaGitExtended.Effects.RemoteOperation
   alias MingaGitExtended.Test.EffectDependencies, as: Dependencies
@@ -213,6 +221,117 @@ defmodule MingaGitExtended.LifecycleTest do
     stop_git_extended!(ctx)
     assert_receive {:DOWN, ^second_ref, :process, ^second_pid, _reason}, 1_000
     assert_git_extended_contributions_removed(ctx)
+  end
+
+  @tag :tmp_dir
+  test "bracket keys navigate both files and diffs only while GitExtended is enabled", %{
+    tmp_dir: root
+  } do
+    ctx = start_lifecycle_context()
+    relative = "sample.txt"
+    path = Path.join(root, relative)
+    base = "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7"
+    current = "line 0\nchanged 1\nline 2\nline 3\nline 4\nline 5\nchanged 6\nline 7"
+    File.write!(path, current)
+    :ok = Stub.set_head(root, relative, base)
+
+    git =
+      start_supervised!(
+        {GitBuffer, git_root: root, file_path: path, initial_content: current, backend: Stub}
+      )
+
+    editor =
+      start_editor(current,
+        file_path: path,
+        command_registry: ctx.command_registry,
+        keymap_server: ctx.keymap,
+        rendering: :disabled
+      )
+
+    source = editor.buffer
+    Tracker.put_mapping(source, git)
+
+    on_exit(fn ->
+      Tracker.remove_mapping(source)
+      Stub.clear(root)
+    end)
+
+    send_keys_sync(editor, "]d")
+    assert Buffer.cursor(source) == {0, 0}
+    _runtime = start_git_extended!(ctx)
+    assert {:ok, _file} = Git.tracked_file(source)
+
+    for {keys, row} <- [{"]d", 1}, {"]c", 6}, {"]d", 6}, {"[d", 1}, {"]c", 6}, {"[c", 1}] do
+      send_keys_sync(editor, keys)
+      assert Buffer.cursor(source) == {row, 0}
+    end
+
+    send_keys_sync(editor, " gd")
+    diff = active_buffer(editor)
+    assert diff != source
+
+    send_keys_sync(editor, "G[c")
+    {last_hunk, 0} = Buffer.cursor(diff)
+    send_keys_sync(editor, "[d")
+    {first_hunk, 0} = Buffer.cursor(diff)
+    assert first_hunk < last_hunk
+    send_keys_sync(editor, "]c")
+    assert Buffer.cursor(diff) == {last_hunk, 0}
+
+    stop_git_extended!(ctx)
+    send_keys_sync(editor, "[c")
+    assert Buffer.cursor(diff) == {last_hunk, 0}
+  end
+
+  test "conflict jump keys work in a file only while GitExtended is enabled" do
+    ctx = start_lifecycle_context()
+
+    editor =
+      start_editor("before\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n\nend",
+        command_registry: ctx.command_registry,
+        keymap_server: ctx.keymap,
+        rendering: :disabled
+      )
+
+    send_keys_sync(editor, "]x")
+    assert Buffer.cursor(editor.buffer) == {0, 0}
+    _runtime = start_git_extended!(ctx)
+    send_keys_sync(editor, "]x")
+    assert Buffer.cursor(editor.buffer) == {1, 0}
+    send_keys_sync(editor, "G[x")
+    assert Buffer.cursor(editor.buffer) == {1, 0}
+    stop_git_extended!(ctx)
+  end
+
+  test "existing user jump and diff submenu bindings do not block activation or get removed on unload" do
+    ctx = start_lifecycle_context()
+
+    assert :ok =
+             ActiveKeymap.bind(ctx.keymap, {:editor, :normal}, "] d", :move_down, "Down")
+
+    assert :ok =
+             ActiveKeymap.bind(ctx.keymap, :normal, "SPC g d s", :move_up, "Up")
+
+    editor =
+      start_editor("first\nsecond",
+        command_registry: ctx.command_registry,
+        keymap_server: ctx.keymap,
+        capabilities: Capabilities.for_backend(:native_gui),
+        rendering: :disabled
+      )
+
+    _runtime = start_git_extended!(ctx)
+    assert {:ok, _} = CommandRegistry.lookup(ctx.command_registry, :git_status_toggle)
+    send_keys_sync(editor, "]d")
+    assert Buffer.cursor(editor.buffer) == {1, 0}
+    send_keys_sync(editor, " gds")
+    assert Buffer.cursor(editor.buffer) == {0, 0}
+
+    stop_git_extended!(ctx)
+    send_keys_sync(editor, "]d")
+    assert Buffer.cursor(editor.buffer) == {1, 0}
+    send_keys_sync(editor, " gds")
+    assert Buffer.cursor(editor.buffer) == {0, 0}
   end
 
   defp start_lifecycle_context do

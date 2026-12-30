@@ -4,8 +4,6 @@ defmodule MingaGitExtended.CommandsConflictTest do
   alias Minga.Buffer.Process, as: BufferProcess
   alias Minga.Events
   alias Minga.Git.Stub, as: GitStub
-  alias Minga.Keymap.Bindings
-  alias Minga.Keymap.NormalPrefixes
   alias MingaGitExtended.Commands, as: GitCommands
   alias MingaEditor.Session.State, as: SessionState
   alias MingaEditor.State, as: EditorState
@@ -21,16 +19,6 @@ defmodule MingaGitExtended.CommandsConflictTest do
     GitStub.set_root(dir, dir)
     on_exit(fn -> GitStub.clear(dir) end)
     %{root: dir}
-  end
-
-  test "]x and [x normal prefixes resolve to merge conflict navigation" do
-    trie = NormalPrefixes.trie()
-
-    assert {:prefix, right_bracket} = Bindings.lookup(trie, {?], 0})
-    assert {:command, :next_merge_conflict} = Bindings.lookup(right_bracket, {?x, 0})
-
-    assert {:prefix, left_bracket} = Bindings.lookup(trie, {?[, 0})
-    assert {:command, :prev_merge_conflict} = Bindings.lookup(left_bracket, {?x, 0})
   end
 
   test "navigation moves between conflict starts" do

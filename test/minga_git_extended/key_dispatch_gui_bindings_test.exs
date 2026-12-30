@@ -114,7 +114,11 @@ defmodule MingaGitExtended.KeyDispatchGUIBindingsTest do
 
   defp start_keymap do
     keymap = start_supervised!(Supervisor.child_spec({Active, name: nil}, id: make_ref()))
-    :ok = Active.bind(keymap, :normal, "SPC g d", :git_diff_file, "View diff")
+
+    {mode, keys, command, description, opts} =
+      Enum.find(MingaGitExtended.__keybind_schema__(), &(elem(&1, 2) == :git_diff_file))
+
+    :ok = Active.bind(keymap, mode, keys, command, description, opts)
     keymap
   end
 
