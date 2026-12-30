@@ -184,6 +184,16 @@ defmodule MingaGitExtended do
     default: true
   )
 
+  keybind({{:sidebar, "source_control"}, :normal}, "q", :git_status_close, "Close Git status",
+    sidebar_action: "close",
+    default: true
+  )
+
+  keybind({{:sidebar, "source_control"}, :normal}, "r", :git_status_refresh, "Refresh Git status",
+    sidebar_action: "refresh",
+    default: true
+  )
+
   keybind(:normal, "SPC g g", :git_status_toggle, "Git status")
   keybind(:normal, "SPC g f", :git_changed_files, "Changed files")
   keybind(:normal, "SPC g l", :git_log, "Git log")
