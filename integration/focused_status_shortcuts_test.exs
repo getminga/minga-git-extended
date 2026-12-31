@@ -4,6 +4,7 @@ defmodule MingaGitExtended.FocusedStatusShortcutsAdmissionTest do
   use Minga.Test.EditorCase
 
   alias Minga.Command.Registry, as: CommandRegistry
+  alias Minga.Editing
   alias Minga.Extension.{ArtifactAdmission, CodeLease, Publication, Registry, Sdk}
   alias Minga.Extension.Supervisor, as: ExtensionSupervisor
   alias Minga.Git.{StatusEntry, Stub}
@@ -121,6 +122,11 @@ defmodule MingaGitExtended.FocusedStatusShortcutsAdmissionTest do
                        {MingaGitExtended.StatusSidebar, :handle_action, _}}
 
       assert %{id: @sidebar, visible?: true, focused?: true} = Sidebar.active_in_editor(after_q)
+      assert %{pending: :macro_register} = MingaEditor.Editing.mode_state(after_q)
+
+      cancelled = send_key_sync(ctx, 27)
+      refute Editing.owns_next_key?(cancelled)
+      assert %{id: @sidebar, visible?: true, focused?: true} = Sidebar.active_in_editor(cancelled)
 
       Stub.set_status(root, [])
       assert_one_key_action(ctx, ?r, "refresh")
