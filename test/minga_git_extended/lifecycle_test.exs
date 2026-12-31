@@ -6,7 +6,8 @@ defmodule MingaGitExtended.LifecycleTest do
   # Exercises extension module reloads and the global callback registry.
   use ExUnit.Case, async: false
 
-  import Minga.Test.EditorCase, only: [active_buffer: 1, send_keys_sync: 2, start_editor: 2]
+  import Minga.Test.EditorCase,
+    only: [active_buffer: 1, editor_state: 1, send_keys_sync: 2, start_editor: 2]
 
   alias Minga.Buffer
   alias Minga.Command.Registry, as: CommandRegistry
@@ -246,7 +247,6 @@ defmodule MingaGitExtended.LifecycleTest do
         file_path: path,
         command_registry: ctx.command_registry,
         keymap_server: ctx.keymap,
-        sidebar_registry: ctx.host,
         rendering: :disabled
       )
 
@@ -260,7 +260,7 @@ defmodule MingaGitExtended.LifecycleTest do
 
     send_keys_sync(editor, "]d")
     assert Buffer.cursor(source) == {0, 0}
-    _runtime = start_git_extended!(ctx)
+    ctx = start_in_editor!(ctx, editor)
     assert {:ok, _file} = Git.tracked_file(source)
 
     for {keys, row} <- [{"]d", 1}, {"]c", 6}, {"]d", 6}, {"[d", 1}, {"]c", 6}, {"[c", 1}] do
@@ -280,9 +280,14 @@ defmodule MingaGitExtended.LifecycleTest do
     send_keys_sync(editor, "]c")
     assert Buffer.cursor(diff) == {last_hunk, 0}
 
+    diff_ref = Process.monitor(diff)
     stop_git_extended!(ctx)
-    send_keys_sync(editor, "[c")
-    assert Buffer.cursor(diff) == {last_hunk, 0}
+    assert_receive {:DOWN, ^diff_ref, :process, ^diff, _reason}, @timeout
+    assert active_buffer(editor) == source
+    assert_git_extended_contributions_removed(ctx)
+
+    send_keys_sync(editor, "gg]d")
+    assert Buffer.cursor(source) == {0, 0}
   end
 
   test "conflict jump keys work in a file only while GitExtended is enabled" do
@@ -292,18 +297,20 @@ defmodule MingaGitExtended.LifecycleTest do
       start_editor("before\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n\nend",
         command_registry: ctx.command_registry,
         keymap_server: ctx.keymap,
-        sidebar_registry: ctx.host,
         rendering: :disabled
       )
 
     send_keys_sync(editor, "]x")
     assert Buffer.cursor(editor.buffer) == {0, 0}
-    _runtime = start_git_extended!(ctx)
+    ctx = start_in_editor!(ctx, editor)
     send_keys_sync(editor, "]x")
     assert Buffer.cursor(editor.buffer) == {1, 0}
     send_keys_sync(editor, "G[x")
     assert Buffer.cursor(editor.buffer) == {1, 0}
     stop_git_extended!(ctx)
+    assert_git_extended_contributions_removed(ctx)
+    send_keys_sync(editor, "gg]x")
+    assert Buffer.cursor(editor.buffer) == {0, 0}
   end
 
   test "existing user jump and diff submenu bindings do not block activation or get removed on unload" do
@@ -319,19 +326,18 @@ defmodule MingaGitExtended.LifecycleTest do
       start_editor("first\nsecond",
         command_registry: ctx.command_registry,
         keymap_server: ctx.keymap,
-        sidebar_registry: ctx.host,
         capabilities: Capabilities.for_backend(:native_gui),
         rendering: :disabled
       )
 
-    _runtime = start_git_extended!(ctx)
-    assert {:ok, _} = CommandRegistry.lookup(ctx.command_registry, :git_status_toggle)
+    ctx = start_in_editor!(ctx, editor)
     send_keys_sync(editor, "]d")
     assert Buffer.cursor(editor.buffer) == {1, 0}
     send_keys_sync(editor, " gds")
     assert Buffer.cursor(editor.buffer) == {0, 0}
 
     stop_git_extended!(ctx)
+    assert_git_extended_contributions_removed(ctx)
     send_keys_sync(editor, "]d")
     assert Buffer.cursor(editor.buffer) == {1, 0}
     send_keys_sync(editor, " gds")
@@ -383,6 +389,13 @@ defmodule MingaGitExtended.LifecycleTest do
   defp runtime_supervisor(ctx) do
     registry = InstanceRegistry.registry_for_root(ctx.supervisor)
     InstanceRegistry.via(registry, :runtime, :minga_git_extended)
+  end
+
+  defp start_in_editor!(ctx, editor) do
+    ctx = %{ctx | host: Sidebar.table_for(editor_state(editor))}
+    _pid = start_git_extended!(ctx)
+    assert_git_extended_contributions_registered(ctx)
+    ctx
   end
 
   defp start_git_extended!(ctx) do
