@@ -10,7 +10,7 @@ Add this to your Minga `config.exs` and restart. If you installed GitExtended fr
 extension :minga_git_extended, hex: "minga_git_extended", version: "~> 0.1.2"
 ```
 
-Open a file in a Git repository and press `SPC g g` to open Git Status. In the terminal, use `j` and `k` to select a row and `p` to preview its diff. On macOS, right-click a file in the sidebar and choose **Open Diff**. Press `SPC g s` (**Stage hunk**) to stage only the change under the cursor.
+Open a file in a Git repository and press `SPC g g` to open Git Status. When the sidebar has focus, `r` refreshes it and `q` closes it. In the terminal, use `j` and `k` to select a row and `p` to preview its diff. On macOS, right-click a file in the sidebar and choose **Open Diff**. Press `SPC g s` (**Stage hunk**) to stage only the change under the cursor.
 
 In Vim Normal mode, use `]d` and `[d` to jump between Git hunks in a file or a GitExtended diff. `]c` and `[c` do the same thing. Use `]x` and `[x` to jump between merge conflicts.
 
@@ -37,3 +37,11 @@ MINGA_HOST_SOURCE=/path/to/minga mix test
 ```
 
 Set `MINGA_SDK_PATH` to a local SDK checkout when validating against an unpublished SDK candidate.
+
+To verify `q` and `r` through real extension admission, run the following from a Minga source checkout. Run it once with a host that reports SDK 0.2.2 and once with a host that reports SDK 0.3.0 and supports focused sidebar shortcuts. The 0.2.2 host must use the existing raw keys; the 0.3.0 host must use the declared actions. Verify both hosts and build the package against the published SDK before releasing.
+
+```sh
+MIX_ENV=test mix deps.get
+MIX_ENV=test mix native.build.support
+mix test /absolute/path/to/minga-git-extended/integration/focused_status_shortcuts_test.exs
+```

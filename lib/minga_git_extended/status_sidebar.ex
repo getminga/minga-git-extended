@@ -81,7 +81,12 @@ defmodule MingaGitExtended.StatusSidebar do
       action_handler: {__MODULE__, :handle_action},
       notify_on_close?: true,
       badge_count: 0,
-      snapshot: Snapshot.new(status: :empty, message: "Open a repository to view status")
+      snapshot:
+        Snapshot.new(
+          status: :empty,
+          message: "Open a repository to view status",
+          controls: [refresh_control()]
+        )
     })
   end
 
@@ -267,7 +272,11 @@ defmodule MingaGitExtended.StatusSidebar do
         Sidebar.publish_snapshot(
           @source,
           @sidebar_id,
-          Snapshot.new(status: :loading, message: "Loading Git status…", rows: [])
+          Snapshot.new(
+            status: :loading,
+            message: "Loading Git status…",
+            controls: [refresh_control()]
+          )
         )
     end
 
@@ -573,7 +582,11 @@ defmodule MingaGitExtended.StatusSidebar do
       Sidebar.publish_snapshot(
         @source,
         @sidebar_id,
-        Snapshot.new(status: :empty, message: "Not in a git repository", rows: [], controls: [])
+        Snapshot.new(
+          status: :empty,
+          message: "Not in a git repository",
+          controls: [refresh_control()]
+        )
       )
 
     _ = Sidebar.set_badge_count(@source, @sidebar_id, 0)
@@ -738,15 +751,20 @@ defmodule MingaGitExtended.StatusSidebar do
     :ok
   end
 
+  @spec refresh_control() :: Snapshot.control()
+  defp refresh_control do
+    Snapshot.control(
+      kind: :toolbar,
+      label: "Refresh",
+      action_id: "refresh",
+      accessibility_label: "Refresh Git status"
+    )
+  end
+
   @spec header_controls() :: [Snapshot.control()]
   defp header_controls do
     [
-      Snapshot.control(
-        kind: :toolbar,
-        label: "Refresh",
-        action_id: "refresh",
-        accessibility_label: "Refresh Git status"
-      ),
+      refresh_control(),
       Snapshot.control(
         kind: :toolbar,
         label: "Stage All",
