@@ -40,7 +40,7 @@ defmodule MingaGitExtended.MixProject do
   defp deps(_env) do
     sdk =
       case System.get_env("MINGA_SDK_PATH") do
-        nil -> {:minga_sdk, "~> 0.2.2", runtime: false}
+        nil -> {:minga_sdk, "~> 0.2.2 or ~> 0.3.0", runtime: false}
         path -> {:minga_sdk, path: Path.expand(path), runtime: false}
       end
 
