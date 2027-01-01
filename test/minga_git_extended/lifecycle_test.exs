@@ -3,10 +3,11 @@ defmodule MingaGitExtended.LifecycleTest do
   Lifecycle coverage for GitExtended's source-owned registration.
   """
 
-  # Exercises the global native sidebar registry and extension module reloads.
+  # Exercises extension module reloads and the global callback registry.
   use ExUnit.Case, async: false
 
-  import Minga.Test.EditorCase, only: [active_buffer: 1, send_keys_sync: 2, start_editor: 2]
+  import Minga.Test.EditorCase,
+    only: [active_buffer: 1, editor_state: 1, send_keys_sync: 2, start_editor: 2]
 
   alias Minga.Buffer
   alias Minga.Command.Registry, as: CommandRegistry
@@ -14,6 +15,7 @@ defmodule MingaGitExtended.LifecycleTest do
   alias Minga.Extension.CallbackInvoker
   alias Minga.Extension.CodeLease
   alias Minga.Extension.InstanceRegistry
+  alias Minga.Extension.Publication
   alias Minga.Extension.Registry, as: ExtRegistry
   alias Minga.Extension.RuntimeSupervisor
   alias Minga.Extension.Supervisor, as: ExtSupervisor
@@ -258,7 +260,7 @@ defmodule MingaGitExtended.LifecycleTest do
 
     send_keys_sync(editor, "]d")
     assert Buffer.cursor(source) == {0, 0}
-    _runtime = start_git_extended!(ctx)
+    ctx = start_in_editor!(ctx, editor)
     assert {:ok, _file} = Git.tracked_file(source)
 
     for {keys, row} <- [{"]d", 1}, {"]c", 6}, {"]d", 6}, {"[d", 1}, {"]c", 6}, {"[c", 1}] do
@@ -278,9 +280,14 @@ defmodule MingaGitExtended.LifecycleTest do
     send_keys_sync(editor, "]c")
     assert Buffer.cursor(diff) == {last_hunk, 0}
 
+    diff_ref = Process.monitor(diff)
     stop_git_extended!(ctx)
-    send_keys_sync(editor, "[c")
-    assert Buffer.cursor(diff) == {last_hunk, 0}
+    assert_receive {:DOWN, ^diff_ref, :process, ^diff, _reason}, @timeout
+    assert active_buffer(editor) == source
+    assert_git_extended_contributions_removed(ctx)
+
+    send_keys_sync(editor, "gg]d")
+    assert Buffer.cursor(source) == {0, 0}
   end
 
   test "conflict jump keys work in a file only while GitExtended is enabled" do
@@ -295,12 +302,15 @@ defmodule MingaGitExtended.LifecycleTest do
 
     send_keys_sync(editor, "]x")
     assert Buffer.cursor(editor.buffer) == {0, 0}
-    _runtime = start_git_extended!(ctx)
+    ctx = start_in_editor!(ctx, editor)
     send_keys_sync(editor, "]x")
     assert Buffer.cursor(editor.buffer) == {1, 0}
     send_keys_sync(editor, "G[x")
     assert Buffer.cursor(editor.buffer) == {1, 0}
     stop_git_extended!(ctx)
+    assert_git_extended_contributions_removed(ctx)
+    send_keys_sync(editor, "gg]x")
+    assert Buffer.cursor(editor.buffer) == {0, 0}
   end
 
   test "existing user jump and diff submenu bindings do not block activation or get removed on unload" do
@@ -320,14 +330,14 @@ defmodule MingaGitExtended.LifecycleTest do
         rendering: :disabled
       )
 
-    _runtime = start_git_extended!(ctx)
-    assert {:ok, _} = CommandRegistry.lookup(ctx.command_registry, :git_status_toggle)
+    ctx = start_in_editor!(ctx, editor)
     send_keys_sync(editor, "]d")
     assert Buffer.cursor(editor.buffer) == {1, 0}
     send_keys_sync(editor, " gds")
     assert Buffer.cursor(editor.buffer) == {0, 0}
 
     stop_git_extended!(ctx)
+    assert_git_extended_contributions_removed(ctx)
     send_keys_sync(editor, "]d")
     assert Buffer.cursor(editor.buffer) == {1, 0}
     send_keys_sync(editor, " gds")
@@ -344,6 +354,7 @@ defmodule MingaGitExtended.LifecycleTest do
       start_supervised!({CommandRegistry, name: unique_name("git_extended_command_registry")})
 
     keymap = start_supervised!({ActiveKeymap, name: nil})
+    {:ok, host} = Publication.host(start_supervised!({Publication, name: nil}))
     path = Path.expand("../../lib", __DIR__)
 
     :ok = ExtRegistry.register(registry, :minga_git_extended, path, [])
@@ -352,7 +363,8 @@ defmodule MingaGitExtended.LifecycleTest do
       supervisor: supervisor,
       registry: registry,
       command_registry: command_registry,
-      keymap: keymap
+      keymap: keymap,
+      host: host
     }
   end
 
@@ -379,6 +391,13 @@ defmodule MingaGitExtended.LifecycleTest do
     InstanceRegistry.via(registry, :runtime, :minga_git_extended)
   end
 
+  defp start_in_editor!(ctx, editor) do
+    ctx = %{ctx | host: Sidebar.table_for(editor_state(editor))}
+    _pid = start_git_extended!(ctx)
+    assert_git_extended_contributions_registered(ctx)
+    ctx
+  end
+
   defp start_git_extended!(ctx) do
     {:ok, entry} = ExtRegistry.get(ctx.registry, :minga_git_extended)
 
@@ -390,6 +409,7 @@ defmodule MingaGitExtended.LifecycleTest do
                entry,
                command_registry: ctx.command_registry,
                keymap: ctx.keymap,
+               publication_owner: ctx.host,
                code_lease: @admission
              )
 
@@ -402,6 +422,7 @@ defmodule MingaGitExtended.LifecycleTest do
     opts = [
       command_registry: ctx.command_registry,
       keymap: ctx.keymap,
+      publication_owner: ctx.host,
       code_lease: @admission
     ]
 
@@ -424,13 +445,15 @@ defmodule MingaGitExtended.LifecycleTest do
     assert {:command, :git_branch_picker, _description} = lookup_leader(ctx.keymap, "g b")
     assert {:command, :git_blame_line, _description} = lookup_leader(ctx.keymap, "g B")
     assert {:command, :git_stage_hunk, _description} = lookup_leader(ctx.keymap, "g s")
-    assert %{semantic_kind: "source_control", source: @source} = Sidebar.get("source_control")
+
+    assert %{semantic_kind: "source_control", source: @source} =
+             Sidebar.get(ctx.host, "source_control")
   end
 
   defp assert_git_extended_contributions_removed(ctx) do
     assert :error = CommandRegistry.lookup(ctx.command_registry, :git_status_toggle)
     assert :not_found = lookup_leader(ctx.keymap, "g g")
-    assert Sidebar.get("source_control") == nil
+    assert Sidebar.get(ctx.host, "source_control") == nil
   end
 
   defp lookup_leader(keymap, sequence) do
@@ -458,10 +481,7 @@ defmodule MingaGitExtended.LifecycleTest do
   end
 
   defp callbacks(scheduler) do
-    %{
-      editor_effects: &EffectScheduler.cancel_source(scheduler, &1),
-      sidebars: &Sidebar.unregister_source/1
-    }
+    %{editor_effects: &EffectScheduler.cancel_source(scheduler, &1)}
   end
 
   defp running_task_ref(scheduler, request_id) do
@@ -487,6 +507,5 @@ defmodule MingaGitExtended.LifecycleTest do
   defp cleanup_git_extended_contributions do
     :ok = CommandRegistry.unregister_source(@source)
     :ok = ActiveKeymap.unregister_source(@source)
-    :ok = Sidebar.unregister_source(@source)
   end
 end
